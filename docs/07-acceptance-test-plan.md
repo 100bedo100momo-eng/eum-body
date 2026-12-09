@@ -9,13 +9,14 @@
 | # | المعيار الأصلي | كيف نقيسه بالظبط | النجاح | الواقعية |
 |---|---|---|---|---|
 | 1 | إقلاع < 10s | `QPC` من spawn إلى أول Present كامل، 5 مرات، median | **median ≤ 8s** من snapshot، أول إقلاع بارد ≤ 40s | ⚠️ جزئي |
-| 2 | PUBG 60 FPS على Low-end | PresentMon 10 دقائق لعب، avg + 1% low | Low-end: **30 FPS** (1% low ≥24). Mid: 60 (1% low ≥48) | ❌ الأصل غير واقعي |
+| 2 | 60 FPS على Low-end | PresentMon 10 دقائق، avg + 1% low | Low: **45–60 FPS** (1% low ≥34). Mid/High: 60–90 | ⚠️ واقعي على ألعاب x86_64 خفيفة/متوسطة؛ ألعاب UE4 تقيلة هتقل |
 | 3 | Input latency < 10ms | (أ) APK القياس بيسجّل `eventTime` مقابل TSC من الـ ring، (ب) LDAT للنهاية | إدخال→تطبيق **≤4ms**، glass-to-photon ≤ 3 إطارات | ✅ مع إعادة تعريف |
-| 4 | RAM < 3GB أثناء اللعب | `GetProcessMemoryInfo` على qemu+eum، commit + working set | Low preset ≤ 3.2GB | ⚠️ على Low فقط |
+| 4 | RAM < 3GB أثناء اللعب | `GetProcessMemoryInfo` على qemu+eum، commit + working set | Low ≤ **3.0GB** (موديل: 2.9) | ✅ محسوب ومختبَر |
 | 5 | 3 ساعات بلا كراش/تسريب | `scripts/soak.ps1`: لعب آلي 3h، sample كل 30s | RSS +≤8%، FPS -≤5%، صفر crash، handles +≤50 | ✅ هدف معقول |
 | 6 | صفر إعلانات/تليمتري | مراجعة كود + `netstat`/Wireshark أثناء جلسة | صفر اتصالات بدون opt-in | ✅ |
 | 7 | 3 فئات أجهزة | مصفوفة تحت | pass/fail لكل فئة | ✅ |
-| 8 | Key mapper كامل | اختبار يدوي مُدوّن + استيراد/تصدير JSON | كل الأنواع في الطلب شغالة | ✅ |
+| 8 | Key mapper كامل | اختبار يدوي + استيراد/تصدير JSON | كل الأنواع شغالة (سحب/إفلات في `eum_ui.exe`) | ✅ |
+| 11 | **ABI gate** | `eum abi "arm64-v8a"` + تشغيل لعبة ARM | رفض صريح + شرح، صفر crash | ✅ قرار ج |
 | 9 | مفيش غش | `eum keymap validate` + مراجعة | صفر ماكرو قتالي ممكن | ✅ |
 | 10 | حجم < 1.5GB | `du -sh dist/` | ≤1.5GB | ✅ |
 

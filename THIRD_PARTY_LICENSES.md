@@ -14,8 +14,8 @@ checked off.**
 | Qt 6 (Quick/Gui/Core) | 6.5 LTS | **LGPL-3.0** (or commercial) | Dynamic linking only; allow the user to replace Qt DLLs; publish our Qt modifications (none planned) | ⬜ |
 | NSIS | 3.09 | zlib/libpng | Notice in installer's about screen | ⬜ |
 | Microsoft VC++ runtime | 14.3x | Microsoft redistributable terms | Redistributable package only, unmodified | ⬜ |
-| **libndk_translation** | — | **Proprietary (Google)** | **Not redistributable.** Must NOT be inside our installer or image unless licensed. | 🚫 **blocker** |
-| Intel Houdini | — | Proprietary, EOL | Not licensable | 🚫 |
+| **libndk_translation** | — | Proprietary (Google) | **Not shipped** (decision C: x86_64-only). Not present in our installer, image or config. | ✅ resolved |
+| Intel Houdini | — | Proprietary, EOL | Not shipped | ✅ n/a |
 | Google Mobile Services | — | Proprietary | Never bundled; user installs their own APK | 🚫 |
 | PUBG Mobile assets / Tencent marks | — | Trademark | No use in product name/logo; descriptive "supports" wording with disclaimer only | ⚠️ review |
 

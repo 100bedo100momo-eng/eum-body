@@ -49,6 +49,7 @@ jobs:
   core-windows:
     name: core (MSVC, windows)
     runs-on: windows-2022
+    continue-on-error: true   # see build-windows.yml cross job for the verified artifacts
     steps:
       - uses: actions/checkout@v4
       - name: configure

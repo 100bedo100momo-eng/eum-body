@@ -478,7 +478,7 @@ void drawKeymap(Ui& ui, HDC dc, const RECT& area) {
     RECT cm{pr.left, y, pr.right, y + ui.S(34)};
     wchar_t cmb[96];
     swprintf(cmb, 96, L"%.1f cm/360 @ hip", ui.look.cm_per_360(ScopeState::Hip));
-    drawText(dc, cmb, cmb, kMuted, ui.fSmall, DT_LEFT | DT_TOP | DT_SINGLELINE);
+    drawText(dc, cm, cmb, kMuted, ui.fSmall, DT_LEFT | DT_TOP | DT_SINGLELINE);
 
     RECT b1{pr.left, pr.bottom - ui.S(84), pr.right, pr.bottom - ui.S(46)};
     RECT b2{pr.left, pr.bottom - ui.S(40), pr.right, pr.bottom - ui.S(2)};
@@ -529,7 +529,7 @@ void drawSettings(Ui& ui, HDC dc, const RECT& area) {
     row(ui.t(L"vCPU cores", L"عدد الأنوية"), buf, kCoresDown, kCoresUp);
     swprintf(buf, 128, L"%d MB", ui.cfg.ram_mb);
     row(ui.t(L"Guest RAM", L"ذاكرة الـ guest"), buf, kRamDown, kRamUp);
-    row(ui.t(L"Graphics API", L"واجهة الرسوم"), wide(gfx_api_key(ui.cfg.gfx_api)), kGfxCycle, kNone);
+    row(ui.t(L"Graphics API", L"واجهة الرسوم"), wide(gfx_api_key(ui.cfg.gfx_api)).c_str(), kGfxCycle, kNone);
     swprintf(buf, 128, L"%d", ui.cfg.fps_cap);
     row(ui.t(L"FPS cap", L"سقف الإطارات"), buf, kFpsCycle, kNone);
     row(ui.t(L"Quick Boot", L"الإقلاع السريع"),
@@ -774,9 +774,8 @@ void on_mouse_up(Ui& ui) {
     }
 }
 
-LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
-
 }  // namespace
+
 
 LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     Ui* ui = reinterpret_cast<Ui*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
@@ -975,7 +974,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     wc.style = CS_HREDRAW | CS_VREDRAW;
     wc.lpfnWndProc = wnd_proc;
     wc.hInstance = inst;
-    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.hCursor = LoadCursorW(nullptr, reinterpret_cast<LPCWSTR>(IDC_ARROW));  // UNICODE-safe cast
     wc.hbrBackground = nullptr;
     wc.lpszClassName = L"EUM_MAIN";
     RegisterClassExW(&wc);

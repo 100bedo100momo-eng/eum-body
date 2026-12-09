@@ -17,6 +17,7 @@ eum-body/
 │   ├── 07-acceptance-test-plan.md
 │   ├── 08-roadmap.md
 │   └── 09-adr.md                 ← قرارات معمارية مرقّمة
+├── CMakeLists.txt                ← يبني eum_ui.exe + eum.exe + eum_tests.exe
 ├── core/                         ← C++20، صفر اعتماديات خارجية
 │   ├── CMakeLists.txt            ← build ويندوز (MSVC) + لينكس
 │   ├── build.sh                  ← build سريع بدون cmake (CI/تطوير)
@@ -33,7 +34,8 @@ eum-body/
 │   │   └── platform/windows/     ← raw input + WASAPI + launcher (ويندوز)
 │   ├── apps/eum_cli.cpp          ← doctor/plan/keymap/bench/lat
 │   └── tests/test_main.cpp       ← 130 فحص بدون إطار خارجي
-├── ui/                           ← Qt6 Quick
+├── app/win32/main.cpp            ← الواجهة الفعلية (Win32/GDI، بدون Qt)
+├── ui/                           ← Qt6 Quick (مسار اختياري -DEUM_WITH_QT=ON)
 │   ├── CMakeLists.txt
 │   ├── src/backend.cpp/.hpp      ← QML ↔ core bridge
 │   └── qml/{Main,KeyMapper,FirstRun,Settings,Diagnostics,Hud}.qml
