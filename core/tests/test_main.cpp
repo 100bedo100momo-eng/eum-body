@@ -611,7 +611,7 @@ void test_diagnostics() {
     CHECK(report.ready);
     CHECK(report.score >= 90);
     CHECK(report.checks.size() >= 8);
-    CHECK(report.estimated_total_mb > cfg.ram_mb);
+    CHECK(report.estimated_total_mb > static_cast<std::uint64_t>(cfg.ram_mb));
 
     section("diagnostics/broken-host");
     HostFacts bad = good;
