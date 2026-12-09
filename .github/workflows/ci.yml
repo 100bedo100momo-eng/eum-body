@@ -49,7 +49,6 @@ jobs:
   core-windows:
     name: core (MSVC, windows)
     runs-on: windows-2022
-    continue-on-error: true   # see build-windows.yml cross job for the verified artifacts
     steps:
       - uses: actions/checkout@v4
       - name: configure
@@ -57,7 +56,7 @@ jobs:
       - name: build
         run: cmake --build build --config Release
       - name: tests
-        run: ./build/Release/eum_tests.exe
+        run: ./build/core/Release/eum_tests.exe
 
   no-cheat-policy:
     name: macro policy gate
