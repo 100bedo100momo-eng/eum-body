@@ -1,0 +1,53 @@
+// EUM Emulator - QEMU launcher planning (the "compile a config into a QEMU
+// command line" layer). Kept side-effect free: the CLI can print the plan, the
+// GUI can show it, and tests can assert on it without starting a VM.
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+
+#include <string>
+#include <vector>
+
+#include "eum/config.hpp"
+#include "eum/issue.hpp"
+
+namespace eum {
+
+enum class Accel { Whpx, AeHD, Tcg };
+
+inline const char* accel_key(Accel a) {
+    switch (a) {
+        case Accel::Whpx: return "whpx";
+        case Accel::AeHD: return "aehd";
+        case Accel::Tcg: return "tcg";
+    }
+    return "tcg";
+}
+
+struct QemuPlan {
+    std::string exe;
+    std::vector<std::string> args;
+    Accel accel = Accel::Whpx;
+    // gfxstream (and Quick Boot snapshots that include GPU state) require the
+    // Android-emulator QEMU fork, not vanilla upstream QEMU.
+    bool requires_emulator_fork = true;
+    bool requires_patched_audio = false;
+    bool requires_patched_input = false;
+    std::vector<Issue> notes;
+
+    std::string command_line() const;
+    std::string summary_json() const;
+};
+
+QemuPlan build_plan(const VmConfig& c, const HostFacts& h);
+
+// Chooses the fastest accelerator that is actually usable on this host.
+// WHPX wins whenever it is available because it coexists with Hyper-V/WSL2;
+// AEHD is only chosen when the user explicitly does not run Hyper-V.
+Accel choose_accel(const HostFacts& h, std::vector<Issue>* notes);
+
+// Backing-file overlay naming; one overlay per instance keeps multi-instance
+// cheap and makes "reset instance" a single file delete.
+std::string overlay_path(const VmConfig& c);
+std::string pipe_name(const VmConfig& c, const char* kind);
+
+}  // namespace eum
