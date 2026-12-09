@@ -34,6 +34,8 @@ CORE_SRC=(
   core/src/adb.cpp
   core/src/process.cpp
   core/src/qmp.cpp
+  core/src/quickboot.cpp
+  core/src/quickboot_qmp.cpp
   core/src/platform/windows/input_win.cpp
   core/src/platform/windows/launcher_win.cpp
   core/src/platform/windows/process_win.cpp

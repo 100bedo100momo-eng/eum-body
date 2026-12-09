@@ -25,6 +25,8 @@ add_library(eum_core STATIC
   src/adb.cpp
   src/process.cpp
   src/qmp.cpp
+  src/quickboot.cpp
+  src/quickboot_qmp.cpp
   src/platform/probe.cpp
 )
 target_include_directories(eum_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)

@@ -37,6 +37,8 @@
 #include "eum/inputpipe.hpp"
 #include "eum/keymap.hpp"
 #include "eum/process.hpp"
+#include "eum/qmp.hpp"
+#include "eum/quickboot.hpp"
 #include "eum/vmm.hpp"
 #include "eum/win.hpp"
 
@@ -57,12 +59,14 @@ constexpr COLORREF kAmber = RGB(240, 180, 41);
 constexpr COLORREF kBlue = RGB(59, 130, 246);
 constexpr COLORREF kCombat = RGB(127, 29, 29);
 
-constexpr int kVersionMajor = 0, kVersionMinor = 3, kVersionPatch = 0;
+constexpr int kVersionMajor = 0, kVersionMinor = 4, kVersionPatch = 0;
 
 enum Page { kPlay = 0, kApps, kKeymap, kSettings, kDiagnostics, kAbout, kPageCount };
 
 // Posted by the APK installer worker thread when it is done.
 constexpr UINT kMsgApkDone = WM_APP + 7;
+// Posted by the Quick Boot worker when the snapshot restore finished.
+constexpr UINT kMsgQuickBoot = WM_APP + 8;
 
 // Hit ids. Binding/sensitivity/check ids are offset ranges so one integer is
 // enough to route any click.
@@ -126,15 +130,27 @@ struct Ui {
     // ---- APK installer ----------------------------------------------------
     // The selected file, the live stage and the log are shared with a worker
     // thread (adb can take a minute on a big APK), hence the mutex.
-    std::wstring apkPath;
+    // A bundle is base.apk + split_config.*.apk: keep the whole set, not one path.
+    std::vector<std::wstring> apkFiles;
+    std::wstring apkPath;   // first file, for the drop-zone label
     std::wstring apkStage;
     std::wstring apkResult;
     std::wstring apkDetail;
     std::vector<std::wstring> apkLog;
     std::string adbPath;
     std::atomic<bool> apkBusy{false};
+    // Real progress: bytes handed to adb / total bytes of the selected set.
+    std::atomic<int> apkPercent{0};
+    std::wstring apkBar;                              // "1.2 MiB / 2.6 MiB - pushing base.apk"
+    std::vector<std::wstring> apkSkipped;             // ARM splits refused before pushing
     std::mutex apkMx;
     std::thread installThread;
+
+    // ---- Quick Boot -------------------------------------------------------
+    std::wstring quickbootLine;      // last save/restore outcome, shown on Play
+    std::atomic<bool> quickbootBusy{false};
+    bool quickbootDone = false;
+    std::thread quickbootThread;
 
     // ---- eum-input pump ---------------------------------------------------
     // Drains the input ring into the QEMU chardev pipe. Stops with pumpStop.
@@ -243,6 +259,168 @@ void apply_preset(Ui& ui, Preset p) {
     ui.notify(ui.t(L"Preset applied", L"تم تطبيق الإعداد"));
 }
 
+std::wstring joined(const std::vector<std::string>& items, const wchar_t* sep) {
+    std::wstring out;
+    for (std::size_t i = 0; i < items.size(); ++i) {
+        if (i != 0) out += sep;
+        out += wide(items[i]);
+    }
+    return out;
+}
+
+std::wstring joined_wide(const std::vector<std::wstring>& items, const wchar_t* sep) {
+    std::wstring out;
+    for (std::size_t i = 0; i < items.size(); ++i) {
+        if (i != 0) out += sep;
+        out += items[i];
+    }
+    return out;
+}
+
+std::wstring human_bytes_w(long long bytes) {
+    wchar_t buf[64];
+    if (bytes >= (1024LL * 1024 * 1024)) {
+        swprintf(buf, 64, L"%.2f GiB", static_cast<double>(bytes) / (1024.0 * 1024 * 1024));
+    } else if (bytes >= (1024LL * 1024)) {
+        swprintf(buf, 64, L"%.1f MiB", static_cast<double>(bytes) / (1024.0 * 1024));
+    } else if (bytes >= 1024) {
+        swprintf(buf, 64, L"%.0f KiB", static_cast<double>(bytes) / 1024.0);
+    } else {
+        swprintf(buf, 64, L"%lld B", bytes);
+    }
+    return buf;
+}
+
+// Opens the QMP socket of the running VM. QEMU publishes it as soon as it
+// starts (server,nowait), so a short retry loop is enough and never hangs.
+bool open_qmp(int port, TcpQmpTransport& transport, std::unique_ptr<QmpClient>& client,
+              std::string* error) {
+    if (port <= 0) {
+        if (error) *error = "no qmp port in the plan";
+        return false;
+    }
+    std::string err;
+    for (int attempt = 0; attempt < 50; ++attempt) {
+        if (transport.open(&err)) break;
+        if (attempt == 49) {
+            if (error) *error = err;
+            return false;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    client = std::make_unique<QmpClient>(transport);
+    client->set_timeout_ms(60000);  // savevm writes the whole guest RAM first
+    if (!client->handshake(&err)) {
+        if (error) *error = err;
+        transport.close();
+        client.reset();
+        return false;
+    }
+    return true;
+}
+
+// Quick Boot, exit half: pause -> savevm quickboot -> cont, then record the
+// configuration hash so the next start knows the snapshot belongs to this VM.
+// Runs on the UI thread while the VM is still alive; a 2 GiB guest saves in a
+// couple of seconds on an SSD and the wait cursor covers it.
+quickboot::SaveReport quickboot_save_on_exit(Ui& ui, long long session_ms) {
+    quickboot::SaveReport report;
+    TcpQmpTransport transport("127.0.0.1", ui.plan.qmp_port);
+    std::unique_ptr<QmpClient> client;
+    std::string err;
+    if (!open_qmp(ui.plan.qmp_port, transport, client, &err)) {
+        report.result = quickboot::Result::Failed;
+        report.code = "no-qmp";
+        report.message_en = "QMP was unreachable: no snapshot was written.";
+        report.message_ar = "QMP مش متاح: مفيش snapshot اتكتب.";
+        report.detail = err;
+        return report;
+    }
+    quickboot::Policy policy;
+    policy.tag = "quickboot";
+    auto backend = quickboot::make_qmp_backend(*client);
+    report = quickboot::save(*backend, session_ms, policy);
+    if (report.result == quickboot::Result::Saved) {
+        write_snapshot_meta(ui.cfg);  // only after savevm really succeeded
+    }
+    client->quit();
+    transport.close();
+    return report;
+}
+
+// Quick Boot, start half: verify the tag over QMP, then stop -> loadvm -> cont
+// and measure how long the restore took. If anything is off the guest simply
+// keeps its cold boot; it never fails to start because of a stale snapshot.
+void quickboot_restore_on_start(Ui& ui) {
+    if (!ui.cfg.quickboot) return;
+    const int port = ui.plan.qmp_port;
+    const bool expected = ui.cfg.snapshot_available;
+    if (port <= 0) return;
+
+    if (ui.quickbootThread.joinable()) ui.quickbootThread.join();
+    ui.quickbootBusy.store(true);
+    ui.quickbootThread = std::thread([&ui, port, expected]() {
+        TcpQmpTransport transport("127.0.0.1", port);
+        std::unique_ptr<QmpClient> client;
+        std::string err;
+        std::wstring line;
+        bool ok = false;
+
+        if (!open_qmp(port, transport, client, &err)) {
+            line = ui.t(L"Quick Boot: QMP did not answer, this is a cold boot.",
+                        L"الإقلاع السريع: QMP مردّش، ده إقلاع بارد.");
+        } else {
+            quickboot::Policy policy;
+            policy.tag = "quickboot";
+            auto backend = quickboot::make_qmp_backend(*client);
+
+            std::string info;
+            const bool have_info = backend->hmp(quickboot::info_snapshots_hmp(), &info, &err);
+            const bool present = have_info && quickboot::has_tag(info, policy.tag);
+            const bool restore = expected && present;
+
+            if (restore) {
+                const long long t0 = quickboot::now_ms();
+                std::string pause_err, load_out, cont_err;
+                bool loaded = backend->pause(&pause_err);
+                if (loaded) loaded = backend->hmp("loadvm " + policy.tag, &load_out, &err);
+                const bool bad = loaded && quickboot::hmp_looks_failed(load_out);
+                if (bad) loaded = false;
+                std::string ignored;
+                backend->resume(&ignored);  // resumed either way: never a frozen guest
+                const long long ms = quickboot::now_ms() - t0;
+
+                if (loaded) {
+                    const auto report = quickboot::restore_report(ms, policy, true);
+                    line = wide(ui.arabic ? report.message_ar : report.message_en);
+                    ok = true;
+                } else {
+                    line = ui.t(L"Quick Boot: the snapshot could not be loaded, the guest kept "
+                                L"booting from scratch.",
+                                L"الإقلاع السريع: الـ snapshot ماتحمّلش، الضيف كمّل إقلاع عادي.");
+                    line += L"  (";
+                    line += wide(adb::trim(load_out.empty() ? err : load_out));
+                    line += L")";
+                }
+            } else {
+                const auto report = quickboot::restore_report(-1, policy, false);
+                line = wide(ui.arabic ? report.message_ar : report.message_en);
+                ok = true;
+            }
+            client->quit();
+            transport.close();
+        }
+
+        {
+            std::lock_guard<std::mutex> lock(ui.apkMx);
+            ui.quickbootLine = line;
+        }
+        ui.quickbootBusy.store(false);
+        if (ok) PostMessageW(ui.hwnd, kMsgQuickBoot, 0, 0);
+        ui.quickbootDone = true;
+    });
+}
+
 void start_vm(Ui& ui) {
     if (win::process_alive(ui.vm)) return;
     if (!ui.report.ready) {
@@ -301,7 +479,9 @@ void start_vm(Ui& ui) {
     }
 
     ui.vmStartTick = GetTickCount();
+    ui.quickbootDone = false;
     SetTimer(ui.hwnd, 1, 250, nullptr);
+    quickboot_restore_on_start(ui);  // measures the resume when a snapshot exists
     ui.notify(ui.t(L"VM started", L"تم تشغيل الـ VM"));
 }
 
@@ -310,7 +490,26 @@ void stop_vm(Ui& ui) {
         ui.notify(ui.t(L"No VM running", L"مفيش VM شغال"));
         return;
     }
-    const bool ran_long_enough = ui.vmStartTick != 0 && (GetTickCount() - ui.vmStartTick) > 30000;
+
+    // Wait for the restore probe first: it owns the QMP socket briefly.
+    if (ui.quickbootThread.joinable()) ui.quickbootThread.join();
+
+    const long long session_ms =
+        ui.vmStartTick != 0 ? static_cast<long long>(GetTickCount() - ui.vmStartTick) : 0;
+
+    quickboot::SaveReport report;
+    bool saved = false;
+    if (ui.cfg.quickboot) {
+        HCURSOR old_cursor = SetCursor(LoadCursorW(nullptr, IDC_WAIT));
+        report = quickboot_save_on_exit(ui, session_ms);
+        saved = report.result == quickboot::Result::Saved;
+        SetCursor(old_cursor == nullptr ? LoadCursorW(nullptr, IDC_ARROW) : old_cursor);
+    } else {
+        report.result = quickboot::Result::Disabled;
+        report.message_en = "Quick Boot is off: shutting down without a snapshot.";
+        report.message_ar = "الإقلاع السريع مقفول: بنقفل من غير snapshot.";
+    }
+
     win::stop_vm(ui.vm);
     ui.pumpStop.store(true);
     if (ui.pumpThread.joinable()) ui.pumpThread.join();
@@ -318,13 +517,25 @@ void stop_vm(Ui& ui) {
     ui.vmStartTick = 0;
     KillTimer(ui.hwnd, 1);
     if (ui.rawin != nullptr) ui.rawin->set_look_enabled(false);
-    // Only a run long enough to have a fully booted guest produces a snapshot
-    // that is worth restoring; anything shorter would restore a half-booted VM.
-    const bool wrote = ran_long_enough && write_snapshot_meta(ui.cfg);
+
+    {
+        std::lock_guard<std::mutex> lock(ui.apkMx);
+        ui.quickbootLine = wide(ui.arabic ? report.message_ar : report.message_en);
+    }
     refresh_derived(ui);
-    ui.notify(wrote ? ui.t(L"VM stopped, snapshot recorded", L"تم إيقاف الـ VM وحفظ الـ snapshot")
-                    : ui.t(L"VM stopped (no snapshot: session was too short)",
-                           L"تم إيقاف الـ VM (بدون snapshot: الجلسة كانت قصيرة)"));
+
+    if (saved) {
+        ui.notify(ui.t(L"VM stopped, snapshot saved (next start resumes in seconds)",
+                       L"تم إيقاف الـ VM وحفظ الـ snapshot (التشغيل الجاي بيكمل في ثواني)"));
+    } else if (report.result == quickboot::Result::TooShort) {
+        ui.notify(ui.t(L"VM stopped (no snapshot: the session was too short)",
+                       L"تم إيقاف الـ VM (بدون snapshot: الجلسة كانت قصيرة)"));
+    } else if (report.result == quickboot::Result::Disabled) {
+        ui.notify(ui.t(L"VM stopped", L"تم إيقاف الـ VM"));
+    } else {
+        ui.notify(ui.t(L"VM stopped, but the snapshot failed - see the line on this page",
+                      L"تم إيقاف الـ VM، لكن حفظ الـ snapshot فشل - شوف السطر في الصفحة دي"));
+    }
 }
 
 // ---------------------------------------------------------------- painting
@@ -612,10 +823,20 @@ void drawSettings(Ui& ui, HDC dc, const RECT& area) {
     row(ui.t(L"Graphics API", L"واجهة الرسوم"), wide(gfx_api_key(ui.cfg.gfx_api)).c_str(), kGfxCycle, kNone);
     swprintf(buf, 128, L"%d", ui.cfg.fps_cap);
     row(ui.t(L"FPS cap", L"سقف الإطارات"), buf, kFpsCycle, kNone);
-    row(ui.t(L"Quick Boot", L"الإقلاع السريع"),
-        ui.cfg.snapshot_available ? ui.t(L"snapshot ready", L"snapshot جاهز")
-                                  : ui.t(L"cold boot", L"إقلاع بارد"),
-        kQuickBoot, kNone);
+    {
+        // The label is the truth on disk + what the last save/restore reported.
+        wchar_t qb[128];
+        if (!ui.cfg.quickboot) {
+            swprintf(qb, 128, L"%s", ui.t(L"off", L"مقفول"));
+        } else if (ui.quickbootBusy.load()) {
+            swprintf(qb, 128, L"%s", ui.t(L"restoring...", L"بيرجّع الحالة..."));
+        } else if (ui.cfg.snapshot_available) {
+            swprintf(qb, 128, L"%s", ui.t(L"snapshot ready", L"snapshot جاهز"));
+        } else {
+            swprintf(qb, 128, L"%s", ui.t(L"cold boot", L"إقلاع بارد"));
+        }
+        row(ui.t(L"Quick Boot", L"الإقلاع السريع"), qb, kQuickBoot, kNone);
+    }
 
     // Advanced-only rows
     if (ui.advanced) {
@@ -636,6 +857,17 @@ void drawSettings(Ui& ui, HDC dc, const RECT& area) {
                   L"EUM هيعمل إقلاع بارد مرة وبعدها يعيد إنشاءه عند الخروج النظيف."),
              kMuted, ui.fSmall,
              DT_LEFT | DT_TOP | DT_WORDBREAK | (ui.arabic ? DT_RTLREADING : 0u));
+
+    std::wstring qb_line;
+    {
+        std::lock_guard<std::mutex> lock(ui.apkMx);
+        qb_line = ui.quickbootLine;
+    }
+    if (!qb_line.empty()) {
+        RECT qb_rect{r.left, note.top + ui.S(46), r.right, note.top + ui.S(72)};
+        drawText(dc, qb_rect, qb_line, kAmber, ui.fSmall,
+                 DT_LEFT | DT_TOP | DT_WORDBREAK | (ui.arabic ? DT_RTLREADING : 0u));
+    }
 }
 
 void drawDiagnostics(Ui& ui, HDC dc, const RECT& area) {
@@ -728,40 +960,93 @@ std::string resolve_adb(Ui& ui) {
     return found;
 }
 
+// Picking APKs: one file or a whole bundle (base.apk + split_config.*.apk).
+// The picker returns "dir\0name1\0name2\0" for multi-selection.
 void apk_pick_file(Ui& ui) {
-    wchar_t file[MAX_PATH * 2] = L"";
+    std::vector<wchar_t> buffer(64 * 1024, L'\0');
     OPENFILENAMEW ofn{};
     ofn.lStructSize = sizeof(ofn);
     ofn.hwndOwner = ui.hwnd;
     ofn.lpstrFilter = L"Android apps (*.apk)\0*.apk\0All files\0*.*\0";
-    ofn.lpstrFile = file;
-    ofn.nMaxFile = static_cast<DWORD>(sizeof(file) / sizeof(file[0]));
-    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
-    ofn.lpstrTitle = ui.t(L"Pick an APK to install", L"اختار ملف APK للتثبيت");
+    ofn.lpstrFile = buffer.data();
+    ofn.nMaxFile = static_cast<DWORD>(buffer.size() - 1);
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_ALLOWMULTISELECT | OFN_EXPLORER;
+    ofn.lpstrTitle = ui.t(L"Pick the APK, or base.apk plus its splits",
+                          L"اختار ملف APK، أو base.apk مع ملفات الأجزاء");
     if (GetOpenFileNameW(&ofn) != TRUE) return;
-    ui.apkPath = file;
+
+    const wchar_t* cursor = buffer.data();
+    const std::wstring first = cursor;
+    cursor += first.size() + 1;
+
+    std::vector<std::wstring> picked;
+    if (*cursor == L'\0') {
+        picked.push_back(first);
+    } else {
+        while (*cursor != L'\0') {
+            std::wstring name = cursor;
+            cursor += name.size() + 1;
+            picked.push_back(first + L"\\" + name);
+        }
+    }
+
+    ui.apkFiles = picked;
+    ui.apkPath = picked.empty() ? std::wstring() : picked.front();
     {
         std::lock_guard<std::mutex> lock(ui.apkMx);
         ui.apkResult.clear();
         ui.apkDetail.clear();
         ui.apkStage.clear();
         ui.apkLog.clear();
+        ui.apkBar.clear();
+        ui.apkSkipped.clear();
     }
+    ui.apkPercent.store(0);
 }
 
 void apk_start_install(Ui& ui) {
     if (ui.apkBusy.load()) return;
 
-    if (ui.apkPath.empty()) {
+    if (ui.apkFiles.empty()) {
         apk_pick_file(ui);
-        if (ui.apkPath.empty()) return;
+        if (ui.apkFiles.empty()) return;
     }
 
-    const std::string apk = narrow(ui.apkPath);
-    if (!adb::is_apk_path(apk)) {
-        apk_set_status(ui, L"", ui.t(L"That file is not an APK.", L"الملف ده مش APK."), {});
+    // Build the set from what is on disk, then filter it (ARM splits are never
+    // pushed to an x86_64 guest: they would only make pm fail).
+    std::vector<adb::ApkEntry> entries;
+    for (const auto& wide_path : ui.apkFiles) {
+        const std::string path = narrow(wide_path);
+        if (!adb::is_apk_path(path)) {
+            apk_set_status(ui, L"failed",
+                           ui.t(L"That file is not an APK.", L"الملف ده مش APK."), wide(path));
+            return;
+        }
+        WIN32_FILE_ATTRIBUTE_DATA fad{};
+        if (GetFileAttributesExW(wide_path.c_str(), GetFileExInfoStandard, &fad) == 0) {
+            apk_set_status(ui, L"failed",
+                           ui.t(L"Cannot read that file.", L"مش قادرين نقرا الملف ده."), wide(path));
+            return;
+        }
+        const long long size = (static_cast<long long>(fad.nFileSizeHigh) << 32) |
+                               static_cast<long long>(fad.nFileSizeLow);
+        entries.push_back({path, size});
+    }
+
+    adb::SplitSet set;
+    std::string set_error;
+    for (const auto& entry : entries) {
+        if (!set.add(entry, &set_error)) {
+            apk_set_status(ui, L"failed", wide(set_error), {});
+            return;
+        }
+    }
+    if (!set.valid(&set_error)) {
+        apk_set_status(ui, L"failed", wide(set_error), {});
         return;
     }
+    set.resolve();
+
     if (!win::process_alive(ui.vm)) {
         MessageBoxW(ui.hwnd,
                     ui.t(L"Start the VM first: the APK is installed through adb into the "
@@ -787,11 +1072,19 @@ void apk_start_install(Ui& ui) {
 
     const int port = ui.plan.adb_port != 0 ? ui.plan.adb_port : 40002;
     ui.apkBusy.store(true);
+    ui.apkPercent.store(0);
+    {
+        std::lock_guard<std::mutex> lock(ui.apkMx);
+        ui.apkSkipped.clear();
+        for (const auto& name : set.skipped_names()) ui.apkSkipped.push_back(wide(name));
+        ui.apkBar = L"0 / " + human_bytes_w(set.selected_bytes());
+    }
     apk_set_status(ui, L"connecting",
-                   ui.t(L"Connecting to the guest's adbd...", L"بنوصل لـ adbd بتاع الضيف..."), {});
+                   ui.t(L"Connecting to the guest's adbd...", L"بنوصل لـ adbd بتاع الضيف..."),
+                   wide(set.summary_en()));
 
     if (ui.installThread.joinable()) ui.installThread.join();
-    ui.installThread = std::thread([&ui, apk, adb_bin, port]() {
+    ui.installThread = std::thread([&ui, adb_bin, entries, port]() {
         const std::string serial = adb::serial_for(port);
 
         const ProcessResult conn = run_capture(adb_bin, adb::connect_args(port), 8000);
@@ -805,16 +1098,31 @@ void apk_start_install(Ui& ui) {
         }
 
         apk_set_status(ui, L"installing",
-                       ui.t(L"Installing (this can take a minute)...",
-                           L"بنثبّت (ممكن تاخد دقيقة)..."),
-                       wide(adb::file_name(apk)));
+                       ui.t(L"Installing in one pm session...",
+                           L"بنثبّت في جلسة واحدة..."),
+                       {});
 
-        const ProcessResult inst =
-            run_capture(adb_bin, adb::install_args(serial, apk, true), 300000);
-        const adb::Outcome io =
-            adb::parse_install(inst.started ? inst.exit_code : -1, inst.output);
-        if (!io.ok) {
-            apk_set_status(ui, L"failed", wide(io.message_ar), wide(io.detail));
+        // Real progress: the bytes counted here are the bytes we write to adb's
+        // stdin (whole APK set), not a timer.
+        const adb::StreamFn runner = [&adb_bin](const std::vector<std::string>& args,
+                                                const StreamOptions& options) {
+            return run_capture_stream(adb_bin, args, options);
+        };
+        const auto report = adb::install_split(
+            serial, entries, true, runner, [&ui](const adb::InstallStep& step) {
+                const int pct = step.total > 0
+                                    ? static_cast<int>((step.done * 100) / step.total)
+                                    : 0;
+                ui.apkPercent.store(pct);
+                std::lock_guard<std::mutex> lock(ui.apkMx);
+                ui.apkBar = human_bytes_w(step.done) + L" / " + human_bytes_w(step.total) +
+                            L"  " + wide(ui.arabic ? step.label_ar : step.label_en);
+            });
+
+        if (!report.ok) {
+            apk_set_status(ui, L"failed", wide(report.message_ar),
+                           wide(adb::trim(report.detail)));
+            ui.apkPercent.store(0);
             ui.apkBusy.store(false);
             PostMessageW(ui.hwnd, kMsgApkDone, 0, 0);
             return;
@@ -822,18 +1130,25 @@ void apk_start_install(Ui& ui) {
 
         // Confirm with the package manager instead of trusting adb's word.
         apk_set_status(ui, L"verifying",
-                       ui.t(L"Checking the package list...", L"بنتأكد من قائمة الحزم..."), {});
+                       ui.t(L"Checking the package list...", L"بنتأكد من قائمة الحزم..."),
+                       joined(report.written, L", "));
         const ProcessResult listed =
             run_capture(adb_bin, adb::list_packages_args(serial, true), 20000);
         const auto packages = adb::installed_packages(listed.output);
 
         std::wstring done = ui.t(L"Installed. Open it from inside Android.",
                                  L"اتسطّب. افتحه من جوه أندرويد.");
+        if (report.written.size() > 1) {
+            done = std::to_wstring(report.written.size()) +
+                   ui.t(L" APKs installed in one session. Open the app from inside Android.",
+                        L" ملف اتسطّبوا في جلسة واحدة. افتح التطبيق من جوه أندرويد.");
+        }
         if (!packages.empty()) {
             done += L"  (";
             done += std::to_wstring(packages.size());
             done += ui.t(L" apps)", L" تطبيق)");
         }
+        ui.apkPercent.store(100);
         apk_set_status(ui, L"done", done, {});
         ui.apkBusy.store(false);
         PostMessageW(ui.hwnd, kMsgApkDone, 0, 0);
@@ -857,16 +1172,25 @@ void drawApps(Ui& ui, HDC dc, const RECT& area) {
 
     // Drop zone / selected file.
     RECT drop{r.left, r.top, r.right, r.top + ui.S(96)};
-    roundPanel(dc, drop, kPanelAlt, ui.apkPath.empty() ? kBorder : RGB(35, 90, 55));
+    roundPanel(dc, drop, kPanelAlt, ui.apkFiles.empty() ? kBorder : RGB(35, 90, 55));
     RECT dropText = inset(drop, ui.S(14));
-    if (ui.apkPath.empty()) {
+    if (ui.apkFiles.empty()) {
         drawText(dc, dropText,
-                 ui.t(L"No file selected\nDrag an APK here, or press \"Pick APK\"",
-                      L"مفيش ملف مختار\nاسحب APK هنا، أو اضغط \"اختار APK\""),
+                 ui.t(L"No file selected\nDrag an APK (or base.apk + its splits) here, "
+                      L"or press \"Pick APK\"",
+                      L"مفيش ملف مختار\nاسحب APK (أو base.apk مع الأجزاء) هنا، أو اضغط "
+                      L"\"اختار APK\""),
                  kMuted, ui.fUi, DT_CENTER | DT_VCENTER | DT_WORDBREAK);
     } else {
-        drawText(dc, dropText, ui.apkPath, kText, ui.fUi,
-                 DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_PATH_ELLIPSIS);
+        std::wstring label = std::to_wstring(ui.apkFiles.size()) +
+                             ui.t(L" APK(s) selected:\n", L" ملف مختار:\n");
+        for (std::size_t i = 0; i < ui.apkFiles.size() && i < 2; ++i) {
+            if (i != 0) label += L"   +   ";
+            label += wide(adb::file_name(narrow(ui.apkFiles[i])));
+        }
+        if (ui.apkFiles.size() > 2) label += L"   + ...";
+        drawText(dc, dropText, label, kText, ui.fUi,
+                 DT_CENTER | DT_VCENTER | DT_WORDBREAK | DT_END_ELLIPSIS);
     }
     r.top = drop.bottom + ui.S(12);
 
@@ -903,6 +1227,50 @@ void drawApps(Ui& ui, HDC dc, const RECT& area) {
     drawText(dc, status, status_line, status_color, ui.fUi,
              DT_LEFT | DT_TOP | DT_SINGLELINE | DT_END_ELLIPSIS | (ui.arabic ? DT_RTLREADING : 0u));
     r.top += ui.S(26);
+
+    // Real progress: the bar is filled from bytes delivered to adb, and it only
+    // appears once the installer actually started moving data.
+    const int pct = ui.apkPercent.load();
+    const bool show_bar = ui.apkBusy.load() || pct == 100;
+    if (show_bar) {
+        RECT bar_area{r.left, r.top, r.right, r.top + ui.S(18)};
+        roundPanel(dc, bar_area, RGB(13, 17, 23), kBorder);
+        const int inner_w = std::max(0, width(bar_area) - 2);
+        const int filled = (inner_w * pct) / 100;
+        if (filled > 0) {
+            RECT fill{bar_area.left + 1, bar_area.top + 1, bar_area.left + 1 + filled,
+                      bar_area.bottom - 1};
+            fillRect(dc, fill, pct == 100 ? kGreen : kBlue);
+        }
+        wchar_t pct_text[16];
+        swprintf(pct_text, 16, L"%d%%", pct);
+        drawText(dc, bar_area, pct_text, kText, ui.fSmall,
+                 DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+        std::wstring bar_line;
+        {
+            std::lock_guard<std::mutex> lock(ui.apkMx);
+            bar_line = ui.apkBar;
+        }
+        RECT bar_text{r.left, bar_area.bottom + ui.S(2), r.right, bar_area.bottom + ui.S(20)};
+        drawText(dc, bar_text, bar_line, kMuted, ui.fSmall,
+                 DT_LEFT | DT_TOP | DT_SINGLELINE | DT_END_ELLIPSIS);
+        r.top = bar_text.bottom + ui.S(6);
+    }
+
+    // Splits refused before pushing (ARM-only parts of a bundle).
+    {
+        std::lock_guard<std::mutex> lock(ui.apkMx);
+        if (!ui.apkSkipped.empty()) {
+            RECT skip{r.left, r.top, r.right, r.top + ui.S(20)};
+            drawText(dc, skip,
+                     ui.t(L"Skipped ARM splits: ", L"أجزاء ARM اللي اتخطت: ") +
+                         joined_wide(ui.apkSkipped, L", "),
+                     kAmber, ui.fSmall,
+                     DT_LEFT | DT_TOP | DT_SINGLELINE | DT_END_ELLIPSIS);
+            r.top += ui.S(24);
+        }
+    }
 
     // Log tail (newest last, like a console).
     RECT logRect{r.left, r.top, r.right, area.bottom - ui.S(96)};
@@ -1145,35 +1513,52 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_DROPFILES: {
             HDROP drop = reinterpret_cast<HDROP>(wp);
             if (ui != nullptr) {
-                wchar_t file[MAX_PATH * 2] = L"";
                 const UINT count = DragQueryFileW(drop, 0xFFFFFFFF, nullptr, 0);
-                bool started = false;
+                std::vector<std::wstring> files;
                 for (UINT i = 0; i < count; ++i) {
-                    DragQueryFileW(drop, i, file, static_cast<UINT>(sizeof(file) / sizeof(file[0])));
-                    const std::string utf8 = narrow(file);
-                    if (!adb::is_apk_path(utf8)) continue;
-                    ui->apkPath = file;
+                    const UINT len = DragQueryFileW(drop, i, nullptr, 0);
+                    if (len == 0) continue;
+                    std::wstring path(static_cast<std::size_t>(len) + 1, L'\0');
+                    if (DragQueryFileW(drop, i, path.data(), len + 1) == 0) continue;
+                    path.resize(len);
+                    if (!adb::is_apk_path(narrow(path))) continue;
+                    files.push_back(path);
+                }
+                if (files.empty()) {
+                    ui->notify(ui->t(L"Drop an .apk file to install it",
+                                     L"اسحب ملف .apk عشان تسطّبه"));
+                } else {
+                    // A dropped bundle arrives as a group: install it as one session.
+                    ui->apkFiles = files;
+                    ui->apkPath = files.front();
                     {
                         std::lock_guard<std::mutex> lock(ui->apkMx);
                         ui->apkLog.clear();
                         ui->apkResult.clear();
                         ui->apkStage.clear();
                         ui->apkDetail.clear();
+                        ui->apkBar.clear();
                     }
+                    ui->apkPercent.store(0);
                     ui->page = kApps;
                     apk_start_install(*ui);  // drop == intent to install
-                    started = true;
-                    break;
-                }
-                if (!started) {
-                    ui->notify(ui->t(L"Drop an .apk file to install it",
-                                     L"اسحب ملف .apk عشان تسطّبه"));
                 }
                 InvalidateRect(hwnd, nullptr, FALSE);
             }
             DragFinish(drop);
             return 0;
         }
+        case kMsgQuickBoot:
+            if (ui != nullptr) {
+                std::wstring line;
+                {
+                    std::lock_guard<std::mutex> lock(ui->apkMx);
+                    line = ui->quickbootLine;
+                }
+                if (!line.empty()) ui->notify(line);
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return 0;
         case kMsgApkDone:
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
@@ -1389,7 +1774,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
         DispatchMessageW(&msg);
     }
 
-    if (win::process_alive(ui.vm)) win::stop_vm(ui.vm);
+    if (win::process_alive(ui.vm)) stop_vm(ui);  // saves the Quick Boot snapshot
     if (ui.rawin) ui.rawin->stop();
     return 0;
 }

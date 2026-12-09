@@ -21,6 +21,8 @@ SOURCES=(
   src/adb.cpp
   src/process.cpp
   src/qmp.cpp
+  src/quickboot.cpp
+  src/quickboot_qmp.cpp
   src/platform/probe.cpp
   src/platform/posix/process_posix.cpp
   src/platform/posix/qmp_tcp_posix.cpp

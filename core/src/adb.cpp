@@ -378,5 +378,350 @@ std::vector<std::string> new_packages(const std::vector<std::string>& before,
     return out;
 }
 
+// ---------------------------------------------------------------------------
+// split APK sets
+// ---------------------------------------------------------------------------
+SplitKind classify_split(const std::string& name, std::string* qualifier) {
+    if (qualifier != nullptr) qualifier->clear();
+    const std::string lower_name = lower(name);
+    if (lower_name == "base.apk" || lower_name.rfind("split", 0) != 0) {
+        return SplitKind::Base;
+    }
+
+    constexpr std::string_view kPrefix = "split_config.";
+    if (lower_name.rfind(kPrefix, 0) != 0) {
+        return SplitKind::Feature;  // split_feature_*.apk or anything else
+    }
+
+    const std::string rest = lower_name.substr(kPrefix.size());
+    const auto dot = rest.rfind(".apk");
+    const std::string q = dot == std::string::npos ? rest : rest.substr(0, dot);
+    if (qualifier != nullptr) *qualifier = q;
+
+    if (abi_is_arm(q) || abi_is_x86(q) || q == "mips" || q == "mips64") return SplitKind::Abi;
+    if (q.size() > 3 && q.rfind("dpi") == q.size() - 3) return SplitKind::Density;
+    if (q.size() >= 2 && q.size() <= 6 && q.find('_') == std::string::npos) return SplitKind::Language;
+    return SplitKind::Unknown;
+}
+
+bool abi_is_arm(const std::string& qualifier) {
+    const std::string q = lower(qualifier);
+    return q == "arm64_v8a" || q == "arm64-v8a" || q == "armeabi_v7a" || q == "armeabi-v7a" ||
+           q == "armeabi";
+}
+
+bool abi_is_x86(const std::string& qualifier) {
+    const std::string q = lower(qualifier);
+    return q == "x86_64" || q == "x86-64" || q == "x86";
+}
+
+bool SplitSet::add(const ApkEntry& entry, std::string* error) {
+    const std::string name = file_name(entry.path);
+    if (!is_apk_path(entry.path)) {
+        if (error) *error = name + " is not an APK";
+        return false;
+    }
+    for (const auto& existing : files) {
+        if (existing.name == name) {
+            if (error) *error = name + " is already in the set";
+            return false;
+        }
+    }
+    SplitFile file;
+    file.entry = entry;
+    file.name = name;
+    file.kind = classify_split(name, &file.qualifier);
+    files.push_back(file);
+    return true;
+}
+
+bool SplitSet::valid(std::string* error) const {
+    if (files.empty()) {
+        if (error) *error = "the set is empty";
+        return false;
+    }
+    int bases = 0;
+    for (const auto& f : files) {
+        if (f.kind == SplitKind::Base) ++bases;
+        if (f.kind == SplitKind::Unknown) {
+            if (error) *error = "cannot classify " + f.name;
+            return false;
+        }
+    }
+    if (bases != 1) {
+        if (error) {
+            *error = bases == 0 ? "no base.apk in the set"
+                                : "more than one base APK in the set";
+        }
+        return false;
+    }
+    return true;
+}
+
+void SplitSet::resolve() {
+    for (auto& f : files) {
+        switch (f.kind) {
+            case SplitKind::Base:
+            case SplitKind::Density:
+            case SplitKind::Language:
+            case SplitKind::Feature:
+                f.selected = true;
+                break;
+            case SplitKind::Abi:
+                // Decision C: only x86/x86_64 native code can run here.
+                f.selected = abi_is_x86(f.qualifier);
+                break;
+            case SplitKind::Unknown:
+                f.selected = false;
+                break;
+        }
+    }
+}
+
+long long SplitSet::total_bytes() const {
+    long long sum = 0;
+    for (const auto& f : files) sum += f.entry.size;
+    return sum;
+}
+
+long long SplitSet::selected_bytes() const {
+    long long sum = 0;
+    for (const auto& f : files) {
+        if (f.selected) sum += f.entry.size;
+    }
+    return sum;
+}
+
+std::vector<std::string> SplitSet::skipped_names() const {
+    std::vector<std::string> out;
+    for (const auto& f : files) {
+        if (!f.selected) out.push_back(f.name);
+    }
+    return out;
+}
+
+std::string SplitSet::summary_en() const {
+    std::string out = std::to_string(files.size()) + " APK(s), " +
+                      std::to_string(selected_bytes() / 1024) + " KiB to push";
+    const auto skipped = skipped_names();
+    if (!skipped.empty()) out += " (" + std::to_string(skipped.size()) + " arm/unknown split(s) skipped)";
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// install session
+// ---------------------------------------------------------------------------
+std::vector<std::string> install_create_args(const std::string& serial, long long total_bytes,
+                                             bool grant_permissions) {
+    std::vector<std::string> args;
+    if (!serial.empty()) {
+        args.push_back("-s");
+        args.push_back(serial);
+    }
+    std::string cmd = "pm install-create -r -t -S " + std::to_string(total_bytes);
+    if (grant_permissions) cmd += " -g";
+    args.push_back("shell");
+    args.push_back(cmd);
+    return args;
+}
+
+std::vector<std::string> install_write_args(const std::string& serial, const std::string& session,
+                                            const std::string& name, long long size) {
+    std::vector<std::string> args;
+    if (!serial.empty()) {
+        args.push_back("-s");
+        args.push_back(serial);
+    }
+    // exec-in, not shell: it streams stdin as raw binary. `adb shell` rewrites
+    // CR/LF on some Windows builds, which would corrupt the APK mid-transfer.
+    args.push_back("exec-in");
+    // The trailing "-" tells pm to read the APK from stdin; we stream the file
+    // ourselves, which is what makes the progress bar honest.
+    args.push_back("pm install-write -S " + std::to_string(size) + " " + session + " " + name + " -");
+    return args;
+}
+
+std::vector<std::string> install_commit_args(const std::string& serial, const std::string& session) {
+    std::vector<std::string> args;
+    if (!serial.empty()) {
+        args.push_back("-s");
+        args.push_back(serial);
+    }
+    args.push_back("shell");
+    args.push_back("pm install-commit " + session);
+    return args;
+}
+
+std::string parse_install_session(const std::string& output) {
+    // "Success: created install session [1234567]"
+    const auto open = output.find('[');
+    if (open == std::string::npos) return {};
+    const auto close = output.find(']', open);
+    if (close == std::string::npos) return {};
+    std::string id = output.substr(open + 1, close - open - 1);
+    id = trim(id);
+    for (char c : id) {
+        if (!std::isdigit(static_cast<unsigned char>(c))) return {};
+    }
+    return id;
+}
+
+bool parse_install_commit(const std::string& output, std::string* failure_code) {
+    if (failure_code != nullptr) failure_code->clear();
+    if (output.find("Success") != std::string::npos &&
+        output.find("Failure") == std::string::npos) {
+        return true;
+    }
+    const auto failure = output.find("Failure");
+    if (failure != std::string::npos) {
+        if (failure_code != nullptr) {
+            *failure_code = extract_failure_code(std::string_view(output).substr(failure));
+            if (failure_code->empty()) *failure_code = "INSTALL_FAILED";
+        }
+        return false;
+    }
+    // No explicit verdict: treat a clean run with no output as success (older pm).
+    return trim(output).empty();
+}
+
+InstallReport install_split(const std::string& serial, const std::vector<ApkEntry>& apks,
+                            bool grant_permissions, const StreamFn& run,
+                            const std::function<void(const InstallStep&)>& on_step) {
+    InstallReport report;
+
+    SplitSet set;
+    std::string error;
+    for (const auto& entry : apks) {
+        if (!set.add(entry, &error)) {
+            report.code = "invalid-set";
+            report.message_en = "APK set is invalid: " + error;
+            report.message_ar = "مجموعة الملفات غير صالحة: " + error;
+            return report;
+        }
+    }
+    if (!set.valid(&error)) {
+        report.code = "invalid-set";
+        report.message_en = "APK set is invalid: " + error;
+        report.message_ar = "مجموعة الملفات غير صالحة: " + error;
+        return report;
+    }
+    set.resolve();
+    report.skipped = set.skipped_names();
+    report.total_bytes = set.selected_bytes();
+
+    std::vector<const SplitFile*> selected;
+    for (const auto& f : set.files) {
+        if (f.selected) selected.push_back(&f);
+    }
+
+    InstallStep step;
+    step.total = report.total_bytes;
+    step.label_en = "creating the install session";
+    step.label_ar = "بنعمل جلسة تسطيب";
+    if (on_step) on_step(step);
+
+    const ProcessResult create =
+        run(install_create_args(serial, report.total_bytes, grant_permissions), StreamOptions{});
+    report.detail = create.output;
+    if (!create.started) {
+        report.code = "no-adb";
+        report.message_en = "Could not run adb: " + create.error;
+        report.message_ar = "مش قادرين نشغّل adb: " + create.error;
+        return report;
+    }
+    const std::string session = parse_install_session(create.output);
+    if (session.empty()) {
+        std::string code;
+        if (!parse_install_commit(create.output, &code)) {
+            const Outcome mapped = failure_from_code(code);
+            report.code = mapped.code;
+            report.message_en = mapped.message_en;
+            report.message_ar = mapped.message_ar;
+            return report;
+        }
+        report.code = "no-session";
+        report.message_en = "pm did not create an install session.";
+        report.message_ar = "pm ماعملش جلسة تسطيب.";
+        return report;
+    }
+
+    long long done = 0;
+    for (std::size_t i = 0; i < selected.size(); ++i) {
+        const SplitFile* file = selected[i];
+        InstallStep write_step;
+        write_step.index = static_cast<int>(i) + 1;
+        write_step.done = done;
+        write_step.total = report.total_bytes;
+        write_step.label_en = "pushing " + file->name;
+        write_step.label_ar = "بنرفع " + file->name;
+        if (on_step) on_step(write_step);
+
+        StreamOptions options;
+        options.stdin_file = file->entry.path;
+        const long long base = done;
+        options.on_progress = [&](long long fed, long long) {
+            if (!on_step) return;
+            InstallStep p = write_step;
+            p.done = base + fed;
+            on_step(p);
+        };
+        options.timeout_ms = 300000;
+
+        const ProcessResult written =
+            run(install_write_args(serial, session, file->name, file->entry.size), options);
+        done += file->entry.size;
+        if (!written.started) {
+            report.code = "no-adb";
+            report.message_en = "Could not run adb: " + written.error;
+            report.message_ar = "مش قادرين نشغّل adb: " + written.error;
+            return report;
+        }
+        // `pm install-write` answers "Success: streamed N bytes"; anything else
+        // means the split did not land, and a commit would then fail obscurely.
+        if (written.output.find("Success") == std::string::npos) {
+            std::string code;
+            if (!parse_install_commit(written.output, &code)) {
+                const Outcome mapped = failure_from_code(code);
+                report.code = mapped.code;
+                report.message_en = mapped.message_en;
+                report.message_ar = mapped.message_ar;
+                report.detail = written.output;
+                return report;
+            }
+            report.code = "write";
+            report.message_en = "pm refused the split " + file->name + ".";
+            report.message_ar = "pm رفض الجزء " + file->name + ".";
+            report.detail = written.output;
+            return report;
+        }
+        report.written.push_back(file->name);
+    }
+
+    InstallStep commit_step;
+    commit_step.index = static_cast<int>(selected.size()) + 1;
+    commit_step.done = report.total_bytes;
+    commit_step.total = report.total_bytes;
+    commit_step.label_en = "committing";
+    commit_step.label_ar = "بنأكد التسطيب";
+    if (on_step) on_step(commit_step);
+
+    const ProcessResult commit = run(install_commit_args(serial, session), StreamOptions{});
+    report.detail = commit.output;
+    std::string failure;
+    if (!parse_install_commit(commit.output, &failure)) {
+        const Outcome mapped = failure_from_code(failure);
+        report.code = mapped.code;
+        report.message_en = mapped.message_en;
+        report.message_ar = mapped.message_ar;
+        return report;
+    }
+
+    report.ok = true;
+    report.code = "ok";
+    report.message_en = "Installed " + std::to_string(report.written.size()) + " APK(s).";
+    report.message_ar = "اتسطّب " + std::to_string(report.written.size()) + " ملف.";
+    return report;
+}
+
 }  // namespace adb
 }  // namespace eum

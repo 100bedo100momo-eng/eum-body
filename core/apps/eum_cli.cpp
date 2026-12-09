@@ -16,16 +16,28 @@
 #include "eum/json.hpp"
 #include "eum/keymap.hpp"
 #include "eum/process.hpp"
+#include "eum/qmp.hpp"
+#include "eum/quickboot.hpp"
 #include "eum/ring.hpp"
 #include "eum/vmm.hpp"
 
 #include <cstdlib>
+#include <filesystem>
+#include <cinttypes>
+
+#ifdef _WIN32
+#include <io.h>
+#define EUM_ISATTY(fd) _isatty(fd)
+#else
+#include <unistd.h>
+#define EUM_ISATTY(fd) isatty(fd)
+#endif
 
 namespace {
 
 using namespace eum;
 
-constexpr const char* kVersion = "0.3.0";
+constexpr const char* kVersion = "0.4.0";
 
 int usage() {
     std::puts(
@@ -42,9 +54,11 @@ int usage() {
         "  bench  [--events N]              measure input-pipeline cost per event\n"
         "  abi    <abilist> [bridge]        check a guest image ABI list (decision C gate)\n"
         "  lat    [--ar]                    print the latency budget model\n"
-        "  apk    install <file.apk> [--port N] [--adb PATH] [--dry-run] [--json]\n"
-        "                                   push an APK into the running VM over adb\n"
+        "  apk    install <apk...> [--dir D] [--port N] [--adb PATH] [--dry-run] [--json]\n"
+        "                                   install base.apk + splits in one pm session\n"
         "  apk    list [--port N] [--adb PATH]   list installed 3rd-party packages\n"
+        "  quickboot save|status|drop [--port N] [--tag T] [--min-session-ms N] [--json]\n"
+        "                                   snapshot / inspect / delete the Quick Boot state\n"
         "  version\n");
     return 0;
 }
@@ -323,18 +337,76 @@ int cmd_lat(int argc, char** argv) {
 // apk: install an APK into the running guest.
 // Exit codes: 0 ok, 2 usage, 3 adb missing, 4 device/connection, 5 install.
 // ---------------------------------------------------------------------------
+std::string human_bytes(long long bytes) {
+    char buf[64];
+    if (bytes >= (1024LL * 1024 * 1024)) {
+        std::snprintf(buf, sizeof(buf), "%.2f GiB", static_cast<double>(bytes) / (1024.0 * 1024 * 1024));
+    } else if (bytes >= (1024LL * 1024)) {
+        std::snprintf(buf, sizeof(buf), "%.1f MiB", static_cast<double>(bytes) / (1024.0 * 1024));
+    } else if (bytes >= 1024) {
+        std::snprintf(buf, sizeof(buf), "%.0f KiB", static_cast<double>(bytes) / 1024.0);
+    } else {
+        std::snprintf(buf, sizeof(buf), "%lld B", bytes);
+    }
+    return buf;
+}
+
+// Real progress: the numbers come from bytes we already handed to adb.
+class ProgressBar {
+public:
+    void update(const adb::InstallStep& step) {
+        const bool tty = EUM_ISATTY(1) != 0;
+        const int pct = step.total > 0 ? static_cast<int>((step.done * 100) / step.total) : 0;
+        const auto now = std::chrono::steady_clock::now();
+        const auto since = std::chrono::duration_cast<std::chrono::milliseconds>(now - last_).count();
+        if (pct == last_pct_ && since < 120 && step.index == last_index_) return;
+        // Non-tty output must not be a carriage-return soup: print every 10 %.
+        if (!tty && pct / 10 == last_pct_ / 10 && pct != 100) {
+            last_pct_ = pct;
+            last_index_ = step.index;
+            last_ = now;
+            return;
+        }
+        last_pct_ = pct;
+        last_index_ = step.index;
+        last_ = now;
+
+        constexpr int kWidth = 24;
+        const int filled = (pct * kWidth) / 100;
+        std::string bar;
+        for (int i = 0; i < kWidth; ++i) bar += (i < filled ? '#' : '.');
+        std::printf("%s[%s] %3d%%  %s / %s  %s", tty ? "\r" : "", bar.c_str(), pct,
+                    human_bytes(step.done).c_str(), human_bytes(step.total).c_str(),
+                    step.label_en.c_str());
+        std::fflush(stdout);
+        if (!tty || pct == 100) std::printf("\n");
+    }
+    void finish() {
+        if (EUM_ISATTY(1) != 0) std::printf("\n");
+    }
+
+private:
+    std::chrono::steady_clock::time_point last_{};
+    int last_pct_ = -1;
+    int last_index_ = -1;
+};
+
 int cmd_apk(int argc, char** argv) {
     const char* sub = argc >= 3 ? argv[2] : nullptr;
     if (sub == nullptr) {
         std::puts("usage:\n"
-                  "  eum apk install <file.apk> [--port N] [--serial S] [--adb PATH] [--no-grant]\n"
-                  "                             [--dry-run] [--json]\n"
+                  "  eum apk install <base.apk> [split.apk ...] [--dir D] [--port N] [--serial S]\n"
+                  "                  [--adb PATH] [--no-grant] [--dry-run] [--json]\n"
                   "  eum apk list [--port N] [--serial S] [--adb PATH]\n"
-                  "  eum apk connect [--port N] [--adb PATH]");
+                  "  eum apk connect [--port N] [--adb PATH]\n"
+                  "\n"
+                  "  A bundle install = base.apk + split_config.*.apk in one session;\n"
+                  "  arm64/armeabi splits are refused before anything is pushed.");
         return 2;
     }
 
-    std::string apk;
+    std::vector<std::string> apk_inputs;
+    std::string apk_dir;
     std::string adb_override;
     std::string serial;
     int port = 40002;  // instance 0 default: 40000 + 0*4 + 2
@@ -350,11 +422,12 @@ int cmd_apk(int argc, char** argv) {
         else if (a == "--no-grant") grant = false;
         else if (a == "--dry-run") dry_run = true;
         else if (a == "--json") as_json = true;
+        else if (a == "--dir" && i + 1 < argc) apk_dir = argv[++i];
         else if (!a.empty() && a[0] == '-') {
             std::printf("[error] unknown option %s\n", a.c_str());
             return 2;
         } else {
-            apk = a;
+            apk_inputs.push_back(a);
         }
     }
 
@@ -377,25 +450,85 @@ int cmd_apk(int argc, char** argv) {
 
     const std::string sub_s = sub;
     if (sub_s == "install") {
-        if (apk.empty()) {
-            std::puts("[error] apk install needs a file: eum apk install game.apk");
+        // Gather the set: positional APKs plus everything in --dir.
+        std::vector<std::string> paths = apk_inputs;
+        if (!apk_dir.empty()) {
+            std::error_code ec;
+            for (const auto& entry : std::filesystem::directory_iterator(apk_dir, ec)) {
+                if (!entry.is_regular_file(ec)) continue;
+                const std::string p = entry.path().string();
+                if (adb::is_apk_path(p)) paths.push_back(p);
+            }
+            if (ec) {
+                std::printf("[error] cannot read --dir %s: %s\n", apk_dir.c_str(),
+                            ec.message().c_str());
+                return 2;
+            }
+        }
+        if (paths.empty()) {
+            std::puts("[error] apk install needs a file: eum apk install game.apk "
+                      "(or --dir <folder-of-splits>)");
             return 2;
         }
-        if (!adb::is_apk_path(apk)) {
-            std::printf("[error] %s does not look like an APK (.apk expected)\n", apk.c_str());
+
+        std::vector<adb::ApkEntry> entries;
+        for (const auto& path : paths) {
+            if (!adb::is_apk_path(path)) {
+                std::printf("[error] %s does not look like an APK (.apk expected)\n", path.c_str());
+                return 2;
+            }
+            std::error_code ec;
+            const auto size = std::filesystem::file_size(path, ec);
+            if (ec) {
+                std::printf("[error] cannot read %s: %s\n", path.c_str(), ec.message().c_str());
+                return 2;
+            }
+            entries.push_back({path, static_cast<long long>(size)});
+        }
+
+        adb::SplitSet set;
+        std::string set_error;
+        for (const auto& entry : entries) {
+            if (!set.add(entry, &set_error)) {
+                std::printf("[error] %s\n", set_error.c_str());
+                return 2;
+            }
+        }
+        if (!set.valid(&set_error)) {
+            std::printf("[error] invalid APK set: %s\n", set_error.c_str());
             return 2;
         }
+        set.resolve();
+
         if (!require_adb()) return 3;
 
+        const long long total = set.selected_bytes();
+        const auto skipped = set.skipped_names();
+        for (const auto& name : skipped) {
+            std::printf("[skip] %s (ARM split: decision C runs x86_64 guests only)\n", name.c_str());
+        }
+
         if (dry_run) {
-            const auto c = adb::connect_args(port);
-            const auto i2 = adb::install_args(target, apk, grant);
             std::printf("adb = %s\n", adb_bin.c_str());
+            const auto c = adb::connect_args(port);
             std::printf("%s", adb_bin.c_str());
             for (const auto& a : c) std::printf(" %s", a.c_str());
-            std::printf("\n%s", adb_bin.c_str());
-            for (const auto& a : i2) std::printf(" %s", a.c_str());
             std::printf("\n");
+            const auto create = adb::install_create_args(target, total, grant);
+            std::printf("%s", adb_bin.c_str());
+            for (const auto& a : create) std::printf(" %s", a.c_str());
+            std::printf("\n");
+            for (const auto& f : set.files) {
+                if (!f.selected) continue;
+                std::printf("%s", adb_bin.c_str());
+                for (const auto& a : adb::install_write_args(target, "<session>", f.name, f.entry.size)) {
+                    std::printf(" %s", a.c_str());
+                }
+                std::printf("   # streams %s from stdin\n", human_bytes(f.entry.size).c_str());
+            }
+            std::printf("%s", adb_bin.c_str());
+            for (const auto& a : adb::install_commit_args(target, "<session>")) std::printf(" %s", a.c_str());
+            std::printf("\n%s\n", set.summary_en().c_str());
             return 0;
         }
 
@@ -411,30 +544,51 @@ int cmd_apk(int argc, char** argv) {
             return 4;
         }
 
-        std::puts("[2/3] installing");
-        const ProcessResult inst = run_capture(adb_bin, adb::install_args(target, apk, grant), 180000);
-        if (!inst.started) {
-            std::printf("[error] could not run adb: %s\n", inst.error.c_str());
-            return 3;
-        }
-        const adb::Outcome io = adb::parse_install(inst.exit_code, inst.output);
-        if (!io.ok) {
-            std::printf("[error] %s\n        %s\n        code=%s\n", io.message_en.c_str(),
-                        io.detail.c_str(), io.code.c_str());
-            return 5;
+        std::printf("[2/3] pushing %s\n", set.summary_en().c_str());
+        ProgressBar bar;
+        const adb::StreamFn runner = [&adb_bin](const std::vector<std::string>& args,
+                                                const StreamOptions& options) {
+            return run_capture_stream(adb_bin, args, options);
+        };
+        const auto report = adb::install_split(
+            target, entries, grant, runner,
+            [&bar](const adb::InstallStep& step) { bar.update(step); });
+        bar.finish();
+
+        if (!report.ok) {
+            std::printf("[error] %s\n        %s\n        code=%s\n", report.message_en.c_str(),
+                        adb::trim(report.detail).c_str(), report.code.c_str());
+            if (as_json) {
+                json::Value root = json::Value::object();
+                root["ok"] = json::Value(false);
+                root["code"] = json::Value(report.code);
+                root["message"] = json::Value(report.message_en);
+                root["detail"] = json::Value(adb::trim(report.detail));
+                root["serial"] = json::Value(target);
+                std::printf("%s\n", json::dump(root, true).c_str());
+            }
+            return report.code == "invalid-set" ? 2 : (report.code == "no-adb" ? 3 : 5);
         }
 
         std::puts("[3/3] installed");
         if (as_json) {
             json::Value root = json::Value::object();
             root["ok"] = json::Value(true);
-            root["apk"] = json::Value(apk);
+            root["code"] = json::Value(report.code);
             root["serial"] = json::Value(target);
             root["adb"] = json::Value(adb_bin);
-            root["detail"] = json::Value(io.detail);
+            root["bytes"] = json::Value(static_cast<double>(report.total_bytes));
+            json::Value written = json::Value::array();
+            for (const auto& name : report.written) written.push(json::Value(name));
+            json::Value left = json::Value::array();
+            for (const auto& name : report.skipped) left.push(json::Value(name));
+            root["written"] = written;
+            root["skipped"] = left;
+            root["detail"] = json::Value(adb::trim(report.detail));
             std::printf("%s\n", json::dump(root, true).c_str());
         } else {
-            std::printf("ok: %s -> %s\n", adb::file_name(apk).c_str(), target.c_str());
+            std::printf("ok: %zu APK(s), %s -> %s\n", report.written.size(),
+                        human_bytes(report.total_bytes).c_str(), target.c_str());
             std::printf("(start the app inside Android; EUM does not launch it for you)\n");
         }
         return 0;
@@ -482,6 +636,124 @@ int cmd_apk(int argc, char** argv) {
     return 2;
 }
 
+// ---------------------------------------------------------------------------
+// Quick Boot over QMP: pause -> savevm -> cont on exit, loadvm on start.
+// The CLI talks to the same QMP socket the UI does, so `eum quickboot save`
+// works on a VM the UI left running.
+// ---------------------------------------------------------------------------
+int cmd_quickboot(int argc, char** argv) {
+    const std::string sub = argc >= 3 ? argv[2] : "";
+    if (sub != "save" && sub != "status" && sub != "drop") {
+        std::puts("usage:\n"
+                  "  eum quickboot save   [--port N] [--tag T] [--session-ms N] [--min-session-ms N]"
+                  " [--json]\n"
+                  "  eum quickboot status [--port N] [--tag T] [--json]\n"
+                  "  eum quickboot drop   [--port N] [--tag T] [--json]");
+        return 2;
+    }
+
+    int port = 40000;  // instance 0: qmp_port = base
+    std::string tag = "quickboot";
+    long long session_ms = -1;
+    long long min_session_ms = 30000;
+    bool as_json = false;
+
+    for (int i = 3; i < argc; ++i) {
+        const std::string a = argv[i];
+        if (a == "--port" && i + 1 < argc) port = std::atoi(argv[++i]);
+        else if (a == "--tag" && i + 1 < argc) tag = argv[++i];
+        else if (a == "--session-ms" && i + 1 < argc) session_ms = std::atoll(argv[++i]);
+        else if (a == "--min-session-ms" && i + 1 < argc) min_session_ms = std::atoll(argv[++i]);
+        else if (a == "--json") as_json = true;
+        else {
+            std::printf("[error] unknown option %s\n", a.c_str());
+            return 2;
+        }
+    }
+    if (sub == "save" && session_ms < 0) {
+        std::puts("[error] --session-ms is required for `quickboot save`: it is how long the guest\n"
+                  "        has been running, and a too-short session is not worth a snapshot.");
+        return 2;
+    }
+
+    TcpQmpTransport transport("127.0.0.1", port);
+    std::string err;
+    if (!transport.open(&err)) {
+        std::printf("[error] cannot reach QMP on 127.0.0.1:%d: %s\n", port, err.c_str());
+        std::printf("        is the VM running, and is %d its qmp_port?\n", port);
+        return 4;
+    }
+    QmpClient client(transport);
+    if (!client.handshake(&err)) {
+        std::printf("[error] QMP handshake failed: %s\n", err.c_str());
+        transport.close();
+        return 4;
+    }
+
+    quickboot::Policy policy;
+    policy.tag = tag;
+    policy.min_session_ms = min_session_ms;
+    auto backend = quickboot::make_qmp_backend(client);
+
+    if (sub == "save") {
+        const auto report = quickboot::save(*backend, session_ms, policy);
+        if (as_json) {
+            json::Value root = json::Value::object();
+            root["ok"] = json::Value(report.result == quickboot::Result::Saved);
+            root["code"] = json::Value(report.code);
+            root["tag"] = json::Value(tag);
+            root["duration_ms"] = json::Value(static_cast<double>(report.duration_ms));
+            root["detail"] = json::Value(adb::trim(report.detail));
+            std::printf("%s\n", json::dump(root, true).c_str());
+        } else if (report.result == quickboot::Result::Saved) {
+            std::printf("ok: snapshot '%s' saved in %lld ms\n", tag.c_str(), report.duration_ms);
+        } else {
+            std::printf("[skip] %s\n        (%s)\n", report.message_en.c_str(),
+                        adb::trim(report.detail).c_str());
+        }
+        client.quit();
+        transport.close();
+        return report.result == quickboot::Result::Failed ? 5 : 0;
+    }
+
+    if (sub == "drop") {
+        const auto report = quickboot::drop(*backend, policy);
+        std::printf("%s\n", report.result == quickboot::Result::Saved ? "ok: snapshot deleted"
+                                                                      : report.message_en.c_str());
+        client.quit();
+        transport.close();
+        return report.result == quickboot::Result::Saved ? 0 : 5;
+    }
+
+    // status
+    std::string output;
+    if (!backend->hmp(quickboot::info_snapshots_hmp(), &output, &err)) {
+        std::printf("[error] info snapshots failed: %s\n", err.c_str());
+        client.quit();
+        transport.close();
+        return 5;
+    }
+    const auto tags = quickboot::parse_snapshot_tags(output);
+    const bool present = quickboot::has_tag(output, tag);
+    if (as_json) {
+        json::Value root = json::Value::object();
+        root["port"] = json::Value(static_cast<double>(port));
+        root["tag"] = json::Value(tag);
+        root["present"] = json::Value(present);
+        json::Value list = json::Value::array();
+        for (const auto& t : tags) list.push(json::Value(t));
+        root["snapshots"] = list;
+        std::printf("%s\n", json::dump(root, true).c_str());
+    } else {
+        std::printf("snapshots on the VM: %zu\n", tags.size());
+        for (const auto& t : tags) std::printf("  %s%s\n", t.c_str(), t == tag ? "  <- quickboot" : "");
+        std::printf("quickboot: %s\n", present ? "ready" : "not saved yet");
+    }
+    client.quit();
+    transport.close();
+    return present ? 0 : 1;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -494,6 +766,7 @@ int main(int argc, char** argv) {
     if (cmd == "abi") return cmd_abi(argc, argv);
     if (cmd == "lat") return cmd_lat(argc, argv);
     if (cmd == "apk") return cmd_apk(argc, argv);
+    if (cmd == "quickboot") return cmd_quickboot(argc, argv);
     if (cmd == "version") {
         std::printf("eum %s\n", kVersion);
         return 0;

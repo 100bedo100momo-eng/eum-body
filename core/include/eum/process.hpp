@@ -5,6 +5,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -21,6 +22,20 @@ struct ProcessResult {
 // On timeout the child is killed and exit_code stays -1 with error = "timeout".
 ProcessResult run_capture(const std::string& exe, const std::vector<std::string>& args,
                           int timeout_ms = 30000);
+
+// Streaming variant: feeds `options.stdin_file` to the child's stdin while
+// capturing stdout+stderr, and reports how many bytes have been delivered.
+// This is what makes an APK install show *real* progress: we count the bytes we
+// hand to adb, not a timer.
+struct StreamOptions {
+    std::string stdin_file;
+    std::function<void(long long fed, long long total)> on_progress;
+    int chunk_bytes = 256 * 1024;
+    int timeout_ms = 300000;
+};
+
+ProcessResult run_capture_stream(const std::string& exe, const std::vector<std::string>& args,
+                                 const StreamOptions& options);
 
 bool path_exists(const std::string& path);
 
