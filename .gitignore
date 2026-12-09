@@ -9,7 +9,7 @@ core/build/
 # generated artifacts
 *.o
 *.obj
-*.exe
+!release/v0.2.0/*.exe
 *.dll
 *.lib
 *.pdb
