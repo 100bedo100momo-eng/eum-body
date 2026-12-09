@@ -108,8 +108,13 @@ QemuPlan build_plan(VmConfig, HostFacts);  // سطر QEMU كامل + ملاحظ�
 # preset=balanced cores=3 ram=3072MB 1600x900@240 fps=60 accel=whpx gfx=d3d11
 qemu-system-x86_64.exe -machine q35,usb=off,vmport=off,smm=off -accel whpx -cpu max
   -smp 3,cores=3,threads=1,sockets=1 -m 3072 ... -device virtio-multitouch-pci,chardev=in0
-  -audiodev wasapi,id=aud0,exclusive=off,buffer-ms=10 ... -loadvm quickboot
+  -audiodev wasapi,id=aud0,exclusive=off,buffer-ms=10 ... -qmp tcp:127.0.0.1:40000,server,nowait
 ```
+
+> الـ Quick Boot **مش** `-loadvm` على سطر الأوامر: الواجهة بتتأكد من الـ
+> snapshot عبر QMP الأول، وبعدين `stop → loadvm → cont` وبتقيس الزمن
+> (`docs/14-quick-boot.md`). كده snapshot ناقص/قديم بيعمل إقلاع بارد، مش
+> فشل تشغيل.
 
 ---
 

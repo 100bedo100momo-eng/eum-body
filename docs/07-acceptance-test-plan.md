@@ -48,7 +48,12 @@
 | توليد سطر QEMU + اختيار المسرّع | نفس الملف | ✅ |
 | Diagnostics (سليم/مكسور/خطة طاقة) | نفس الملف | ✅ |
 
-**اللي مش آلي هنا وبيحتاج ويندوز:** raw input الحقيقي، WASAPI، quick boot، GPU state restore، soak 3 ساعات.
+**اللي مش آلي هنا وبيحتاج ويندوز:** raw input الحقيقي، WASAPI، GPU state restore، soak 3 ساعات.
+
+**Quick Boot:** السياسة وتسلسل QMP (`stop → savevm → cont` و`stop → loadvm → cont`)
+والميزانية (10 ثواني) وحفظ الـ metadata **آليين** دلوقتي ضد QMP وهمي على loopback
+(`quickboot/*` في `core/tests/test_main.cpp`). اللي لسه محتاج ويندوز+QEMU حقيقي هو
+الزمن الفعلي على جهاز معيّن (`eum quickboot save --port N`).
 
 ---
 

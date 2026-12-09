@@ -6,7 +6,9 @@
 
 #include <windows.h>
 
+#include <cstdio>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "eum/process.hpp"
@@ -170,6 +172,135 @@ ProcessResult run_capture(const std::string& exe, const std::vector<std::string>
     }
 
     CloseHandle(read_pipe);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    r.output = trim_ws(r.output);
+    return r;
+}
+
+ProcessResult run_capture_stream(const std::string& exe, const std::vector<std::string>& args,
+                                 const StreamOptions& options) {
+    ProcessResult r;
+
+    std::wstring cli = quote_arg(widen(exe));
+    for (const auto& a : args) {
+        cli += L' ';
+        cli += quote_arg(widen(a));
+    }
+
+    SECURITY_ATTRIBUTES sa{};
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+
+    HANDLE in_read = nullptr, in_write = nullptr;
+    HANDLE out_read = nullptr, out_write = nullptr;
+    if (!CreatePipe(&in_read, &in_write, &sa, 256 * 1024) ||
+        !CreatePipe(&out_read, &out_write, &sa, 64 * 1024)) {
+        r.error = "CreatePipe failed (" + std::to_string(GetLastError()) + ")";
+        return r;
+    }
+    // Only the child's ends may be inherited.
+    SetHandleInformation(in_write, HANDLE_FLAG_INHERIT, 0);
+    SetHandleInformation(out_read, HANDLE_FLAG_INHERIT, 0);
+
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = in_read;
+    si.hStdOutput = out_write;
+    si.hStdError = out_write;
+
+    PROCESS_INFORMATION pi{};
+    std::vector<wchar_t> mutable_cli(cli.begin(), cli.end());
+    mutable_cli.push_back(L'\0');
+
+    const BOOL ok = CreateProcessW(nullptr, mutable_cli.data(), nullptr, nullptr, TRUE,
+                                   CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+    CloseHandle(in_read);
+    CloseHandle(out_write);
+    if (!ok) {
+        const DWORD err = GetLastError();
+        CloseHandle(in_write);
+        CloseHandle(out_read);
+        r.error = "CreateProcess failed (" + std::to_string(err) + ")";
+        return r;
+    }
+    r.started = true;
+
+    std::FILE* source = nullptr;
+    long long total = 0;
+    if (!options.stdin_file.empty()) {
+        // _wfopen: the path is UTF-8 (Arabic/CJK file names are normal here).
+        source = _wfopen(widen(options.stdin_file).c_str(), L"rb");
+        if (source != nullptr) {
+            std::fseek(source, 0, SEEK_END);
+            total = std::ftell(source);
+            std::fseek(source, 0, SEEK_SET);
+        }
+    }
+
+    std::thread writer([&]() {
+        long long fed = 0;
+        if (source != nullptr) {
+            std::vector<char> chunk(static_cast<std::size_t>(options.chunk_bytes > 0
+                                                                 ? options.chunk_bytes
+                                                                 : 256 * 1024));
+            for (;;) {
+                const std::size_t got = std::fread(chunk.data(), 1, chunk.size(), source);
+                if (got == 0) break;
+                DWORD written = 0;
+                if (!WriteFile(in_write, chunk.data(), static_cast<DWORD>(got), &written, nullptr) ||
+                    written == 0) {
+                    break;
+                }
+                fed += static_cast<long long>(written);
+                if (options.on_progress) options.on_progress(fed, total);
+            }
+            std::fclose(source);
+        }
+        // EOF for the child: adb's `pm install-write ... -` needs it to finish.
+        CloseHandle(in_write);
+    });
+
+    const DWORD deadline = GetTickCount() + static_cast<DWORD>(options.timeout_ms);
+    char buf[4096];
+    bool exited = false;
+    for (;;) {
+        DWORD avail = 0;
+        if (!PeekNamedPipe(out_read, nullptr, 0, nullptr, &avail, nullptr)) break;
+        if (avail > 0) {
+            DWORD got = 0;
+            const DWORD want = avail < sizeof(buf) ? avail : static_cast<DWORD>(sizeof(buf));
+            if (ReadFile(out_read, buf, want, &got, nullptr) && got > 0) {
+                r.output += narrow(buf, got);
+                continue;
+            }
+            break;
+        }
+        if (WaitForSingleObject(pi.hProcess, 15) == WAIT_OBJECT_0) {
+            exited = true;
+            DWORD got = 0;
+            while (ReadFile(out_read, buf, sizeof(buf), &got, nullptr) && got > 0) {
+                r.output += narrow(buf, got);
+            }
+            break;
+        }
+        if (GetTickCount() > deadline) {
+            TerminateProcess(pi.hProcess, 1);
+            r.error = "timeout after " + std::to_string(options.timeout_ms) + " ms";
+            break;
+        }
+    }
+    (void)exited;
+
+    DWORD code = 0;
+    if (WaitForSingleObject(pi.hProcess, 5000) == WAIT_OBJECT_0 &&
+        GetExitCodeProcess(pi.hProcess, &code)) {
+        r.exit_code = static_cast<int>(code);
+    }
+    if (writer.joinable()) writer.join();
+
+    CloseHandle(out_read);
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
     r.output = trim_ws(r.output);

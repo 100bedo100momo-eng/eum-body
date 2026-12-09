@@ -26,6 +26,7 @@
 #include "eum/keymap.hpp"
 #include "eum/process.hpp"
 #include "eum/qmp.hpp"
+#include "eum/quickboot.hpp"
 #include "eum/ring.hpp"
 #include "eum/vmm.hpp"
 
@@ -466,7 +467,10 @@ void test_config_and_plan() {
     CHECK(contains(cli, "wasapi"));
     CHECK(contains(cli, "backing=C:/EUM/images/system.qcow2"));
     CHECK(contains(cli, "main.0.qcow2"));
-    CHECK(contains(cli, "-loadvm quickboot"));
+    // Restore happens over QMP after launch, so -loadvm must NOT be on the
+    // command line (a missing snapshot would make QEMU refuse to start).
+    CHECK(!contains(cli, "-loadvm"));
+    CHECK(contains(plan.notes_text(), "loadvm quickboot"));
     CHECK(plan.requires_patched_input);
     CHECK(plan.requires_emulator_fork);  // gfxstream
     CHECK(contains(cli, "-smp 3,"));     // 4 physical cores -> 3 vCPU, one left for the host
@@ -478,6 +482,7 @@ void test_config_and_plan() {
     virgl.quickboot = false;
     const QemuPlan vplan = build_plan(virgl, weak);
     CHECK(!vplan.requires_emulator_fork);
+    CHECK(!contains(vplan.notes_text(), "loadvm quickboot"));
     CHECK(contains(vplan.command_line(), "virtio-vga-gl"));
     CHECK(!contains(vplan.command_line(), "-loadvm"));
 
@@ -1002,12 +1007,120 @@ void test_qmp_socket() {
     ::close(fd);
 }
 #else
+
 void test_qmp_socket() {
     section("qmp/real-loopback");
     // Windows transports are exercised by the app itself; the protocol logic is
     // covered by the fake transport above.
     CHECK(true);
 }
+#endif
+
+#ifndef _WIN32
+namespace {
+// QMP server for the Quick Boot path: answers stop/cont/query-status and turns
+// human-monitor-command into a recorded HMP line.
+int run_fake_qmp_qb_server(int listen_fd, std::vector<std::string>* seen) {
+    const int c = ::accept(listen_fd, nullptr, nullptr);
+    if (c < 0) return 1;
+    const std::string greeting = std::string(kGreeting) + "\r\n";
+    (void)!::write(c, greeting.data(), greeting.size());
+
+    std::string buf;
+    int id = 0;
+    char chunk[1024];
+    for (;;) {
+        const ssize_t n = ::read(c, chunk, sizeof(chunk));
+        if (n <= 0) break;
+        buf.append(chunk, static_cast<std::size_t>(n));
+        std::size_t nl;
+        while ((nl = buf.find('\n')) != std::string::npos) {
+            std::string line = buf.substr(0, nl);
+            buf.erase(0, nl + 1);
+            if (line.empty()) continue;
+            ++id;
+            std::string reply;
+            if (line.find("human-monitor-command") != std::string::npos) {
+                const auto cmd_pos = line.find("\"command-line\"");
+                std::string hmp;
+                if (cmd_pos != std::string::npos) {
+                    const auto open = line.find('"', line.find(':', cmd_pos));
+                    const auto close = line.find('"', open + 1);
+                    if (open != std::string::npos && close != std::string::npos) {
+                        hmp = line.substr(open + 1, close - open - 1);
+                    }
+                }
+                seen->push_back("hmp:" + hmp);
+                reply = R"({"return":"","id":)" + std::to_string(id) + "}\r\n";
+            } else if (line.find("\"stop\"") != std::string::npos) {
+                seen->push_back("stop");
+                reply = R"({"return":{},"id":)" + std::to_string(id) + "}\r\n";
+            } else if (line.find("\"cont\"") != std::string::npos) {
+                seen->push_back("cont");
+                reply = R"({"return":{},"id":)" + std::to_string(id) + "}\r\n";
+            } else if (line.find("query-status") != std::string::npos) {
+                reply = R"({"return":{"status":"paused","running":false},"id":)" +
+                        std::to_string(id) + "}\r\n";
+            } else if (line.find("quit") != std::string::npos) {
+                reply = R"({"return":{},"id":)" + std::to_string(id) + "}\r\n";
+                (void)!::write(c, reply.data(), reply.size());
+                ::close(c);
+                return 0;
+            } else {
+                reply = R"({"return":{},"id":)" + std::to_string(id) + "}\r\n";
+            }
+            (void)!::write(c, reply.data(), reply.size());
+        }
+    }
+    ::close(c);
+    return 0;
+}
+}  // namespace
+
+void test_quickboot_over_qmp() {
+    section("quickboot/real-qmp-sequence");
+    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(fd >= 0);
+    if (fd < 0) return;
+
+    int one = 1;
+    ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    CHECK(::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+    CHECK(::listen(fd, 1) == 0);
+    socklen_t len = sizeof(addr);
+    CHECK(::getsockname(fd, reinterpret_cast<sockaddr*>(&addr), &len) == 0);
+    const int port = ntohs(addr.sin_port);
+
+    std::vector<std::string> seen;
+    std::thread server(run_fake_qmp_qb_server, fd, &seen);
+
+    TcpQmpTransport transport("127.0.0.1", port);
+    std::string err;
+    CHECK(transport.open(&err));
+    QmpClient client(transport);
+    CHECK(client.handshake(&err));
+
+    auto backend = quickboot::make_qmp_backend(client);
+    CHECK(backend != nullptr);
+    const auto report = quickboot::save(*backend, 90000, quickboot::Policy{});
+    CHECK_EQ(report.result, quickboot::Result::Saved);
+    CHECK_EQ(report.code, std::string("saved"));
+    bool running = true;
+    CHECK(backend->is_running(&running, &err));
+    CHECK(!running);  // the fake guest is paused
+    CHECK(client.quit().ok);
+    transport.close();
+    server.join();
+
+    const std::vector<std::string> expected = {"stop", "hmp:savevm quickboot", "cont"};
+    CHECK(seen == expected);
+}
+#else
+void test_quickboot_over_qmp() { section("quickboot/real-qmp-sequence"); CHECK(true); }
 #endif
 
 // ---------------------------------------------------------------------------
@@ -1054,6 +1167,380 @@ void test_launcher_channels() {
     CHECK_EQ(parsed.value.at("input_pipe").as_string(), p0.input_pipe);
 }
 
+
+// ---------------------------------------------------------------------------
+// Quick Boot: the save sequence must be pause -> savevm -> resume, and must
+// always resume, even when savevm fails (a frozen VM is worse than no snapshot).
+// ---------------------------------------------------------------------------
+namespace {
+class FakeQbBackend : public quickboot::Backend {
+public:
+    std::vector<std::string> log;
+    bool pause_ok = true;
+    bool resume_ok = true;
+    bool hmp_ok = true;
+    std::string hmp_output = "";
+
+    bool pause(std::string* error) override {
+        log.push_back("stop");
+        if (!pause_ok && error) *error = "cannot pause";
+        return pause_ok;
+    }
+    bool resume(std::string* error) override {
+        log.push_back("cont");
+        if (!resume_ok && error) *error = "cannot resume";
+        return resume_ok;
+    }
+    bool is_running(bool* running, std::string*) override {
+        if (running) *running = true;
+        return true;
+    }
+    bool hmp(const std::string& command, std::string* output, std::string*) override {
+        log.push_back(command);
+        if (output) *output = hmp_output;
+        return hmp_ok;
+    }
+};
+}  // namespace
+
+void test_quickboot() {
+    quickboot::Policy policy;  // defaults: 30 s minimum, 10 s resume budget
+    FakeQbBackend backend;
+
+    section("quickboot/disabled");
+    {
+        quickboot::Policy p = policy;
+        p.save_on_exit = false;
+        const auto report = quickboot::save(backend, 120000, p);
+        CHECK_EQ(report.result, quickboot::Result::Disabled);
+        CHECK(backend.log.empty());  // nothing touched the VM
+    }
+
+    section("quickboot/too-short-session");
+    {
+        const auto report = quickboot::save(backend, 5000, policy);
+        CHECK_EQ(report.result, quickboot::Result::TooShort);
+        CHECK_EQ(report.code, std::string("too-short"));
+        CHECK(backend.log.empty());
+    }
+
+    section("quickboot/happy-path-order");
+    backend.log.clear();
+    backend.hmp_output.clear();
+    {
+        const auto report = quickboot::save(backend, 60000, policy);
+        CHECK_EQ(report.result, quickboot::Result::Saved);
+        CHECK_EQ(report.code, std::string("saved"));
+        CHECK_EQ(backend.log.size(), 3u);
+        CHECK_EQ(backend.log[0], std::string("stop"));
+        CHECK_EQ(backend.log[1], std::string("savevm quickboot"));
+        CHECK_EQ(backend.log[2], std::string("cont"));
+    }
+
+    section("quickboot/savevm-failure-still-resumes");
+    backend.log.clear();
+    backend.hmp_output = "Error while writing VM state: No space left on device";
+    {
+        const auto report = quickboot::save(backend, 60000, policy);
+        CHECK_EQ(report.result, quickboot::Result::Failed);
+        CHECK_EQ(report.code, std::string("savevm"));
+        CHECK_EQ(backend.log.back(), std::string("cont"));
+    }
+
+    section("quickboot/pause-failure-skips-savevm");
+    backend.log.clear();
+    backend.hmp_output.clear();
+    backend.pause_ok = false;
+    {
+        const auto report = quickboot::save(backend, 60000, policy);
+        CHECK_EQ(report.code, std::string("pause"));
+        CHECK_EQ(backend.log.size(), 1u);  // only the failed stop
+    }
+    backend.pause_ok = true;
+
+    section("quickboot/hmp-text-classification");
+    CHECK(quickboot::hmp_looks_failed("Error: no such snapshot"));
+    CHECK(quickboot::hmp_looks_failed("Device 'ide0-hd0' is writable but does not support snapshots"));
+    CHECK(quickboot::hmp_looks_failed("savevm: No block device can accept snapshots"));
+    CHECK(!quickboot::hmp_looks_failed(""));
+
+    section("quickboot/info-snapshots-parsing");
+    const std::string info =
+        "List of snapshots present on all disks:\n"
+        "ID        TAG                     VM SIZE                DATE       VM CLOCK\n"
+        "--        ---                     -------                ----       --------\n"
+        "1         quickboot               2.0 GiB 2026-01-02 11:22:33   00:01:23.456\n";
+    const auto tags = quickboot::parse_snapshot_tags(info);
+    CHECK_EQ(tags.size(), 1u);
+    CHECK_EQ(tags[0], std::string("quickboot"));
+    CHECK(quickboot::has_tag(info, "quickboot"));
+    CHECK(!quickboot::has_tag(info, "other"));
+    CHECK_EQ(quickboot::parse_snapshot_tags("no snapshots here").size(), 0u);
+
+    section("quickboot/restore-budget");
+    {
+        const auto fast = quickboot::restore_report(3200, policy, true);
+        CHECK(fast.ok);
+        CHECK(fast.within_budget);
+        CHECK_EQ(fast.code, std::string("resumed"));
+        const auto slow = quickboot::restore_report(14500, policy, true);
+        CHECK(slow.ok);
+        CHECK(!slow.within_budget);
+        CHECK_EQ(slow.code, std::string("slow"));
+        const auto cold = quickboot::restore_report(-1, policy, false);
+        CHECK(cold.ok);
+        CHECK_EQ(cold.code, std::string("cold"));
+        const auto no_qmp = quickboot::restore_report(-1, policy, true);
+        CHECK(!no_qmp.ok);
+        CHECK_EQ(no_qmp.code, std::string("no-qmp"));
+    }
+
+    section("quickboot/hmp-command-strings");
+    CHECK_EQ(quickboot::savevm_hmp("quickboot"), std::string("savevm quickboot"));
+    CHECK_EQ(quickboot::delvm_hmp("x"), std::string("delvm x"));
+}
+
+// ---------------------------------------------------------------------------
+// Split APK sets: an arm64 split must never be pushed to an x86_64 guest.
+// ---------------------------------------------------------------------------
+void test_split_apks() {
+    section("split/classification");
+    std::string qualifier;
+    CHECK_EQ(adb::classify_split("base.apk", &qualifier), adb::SplitKind::Base);
+    CHECK_EQ(adb::classify_split("split_config.arm64_v8a.apk", &qualifier), adb::SplitKind::Abi);
+    CHECK_EQ(qualifier, std::string("arm64_v8a"));
+    CHECK_EQ(adb::classify_split("split_config.x86_64.apk", &qualifier), adb::SplitKind::Abi);
+    CHECK_EQ(qualifier, std::string("x86_64"));
+    CHECK_EQ(adb::classify_split("split_config.xxhdpi.apk", &qualifier), adb::SplitKind::Density);
+    CHECK_EQ(adb::classify_split("split_config.en.apk", &qualifier), adb::SplitKind::Language);
+    CHECK_EQ(adb::classify_split("split_feature_levels.apk", &qualifier), adb::SplitKind::Feature);
+    CHECK(adb::abi_is_arm("arm64_v8a"));
+    CHECK(adb::abi_is_arm("armeabi-v7a"));
+    CHECK(!adb::abi_is_arm("x86_64"));
+    CHECK(adb::abi_is_x86("x86"));
+    CHECK(adb::abi_is_x86("x86_64"));
+
+    section("split/set-filtering");
+    adb::SplitSet set;
+    CHECK(set.add({"C:/g/base.apk", 1000}));
+    CHECK(set.add({"C:/g/split_config.arm64_v8a.apk", 5000}));
+    CHECK(set.add({"C:/g/split_config.x86_64.apk", 4000}));
+    CHECK(set.add({"C:/g/split_config.xxhdpi.apk", 300}));
+    CHECK(set.add({"C:/g/split_config.en.apk", 100}));
+    std::string error;
+    CHECK(set.valid(&error));
+    set.resolve();
+    CHECK_EQ(set.selected_bytes(), 5400);   // base + x86_64 + dpi + language
+    CHECK_EQ(set.total_bytes(), 10400);
+    const auto skipped = set.skipped_names();
+    CHECK_EQ(skipped.size(), 1u);
+    CHECK_EQ(skipped[0], std::string("split_config.arm64_v8a.apk"));
+    CHECK(contains(set.summary_en(), "arm/unknown split(s) skipped"));
+
+    section("split/validation");
+    adb::SplitSet no_base;
+    no_base.add({"C:/g/split_config.x86_64.apk", 10});
+    std::string err2;
+    CHECK(!no_base.valid(&err2));
+    CHECK(contains(err2, "no base.apk"));
+    adb::SplitSet two_bases;
+    two_bases.add({"C:/g/base.apk", 10});
+    two_bases.add({"C:/g/other.apk", 10});
+    std::string err3;
+    CHECK(!two_bases.valid(&err3));
+    CHECK(contains(err3, "more than one base"));
+    adb::SplitSet dup;
+    CHECK(dup.add({"C:/g/base.apk", 10}));
+    std::string err4;
+    CHECK(!dup.add({"D:/x/base.apk", 10}, &err4));
+    CHECK(contains(err4, "already in the set"));
+    adb::SplitSet not_apk;
+    std::string err5;
+    CHECK(!not_apk.add({"C:/g/notes.txt", 10}, &err5));
+
+    section("split/install-session-commands");
+    const auto create = adb::install_create_args("127.0.0.1:40002", 4096, true);
+    CHECK_EQ(create.size(), 4u);
+    CHECK_EQ(create[0], std::string("-s"));
+    CHECK_EQ(create[2], std::string("shell"));
+    CHECK_EQ(create[3], std::string("pm install-create -r -t -S 4096 -g"));
+    const auto write = adb::install_write_args("s", "42", "base.apk", 1000);
+    CHECK_EQ(write[write.size() - 2], std::string("exec-in"));
+    CHECK_EQ(write.back(), std::string("pm install-write -S 1000 42 base.apk -"));
+    const auto commit = adb::install_commit_args("s", "42");
+    CHECK_EQ(commit.back(), std::string("pm install-commit 42"));
+
+    section("split/output-parsing");
+    CHECK_EQ(adb::parse_install_session("Success: created install session [1234567]"),
+             std::string("1234567"));
+    CHECK_EQ(adb::parse_install_session("Success"), std::string(""));
+    CHECK_EQ(adb::parse_install_session("Failure [INSTALL_FAILED_INVALID_APK]"), std::string(""));
+    std::string failure;
+    CHECK(adb::parse_install_commit("Success", &failure));
+    CHECK(adb::parse_install_commit("", &failure));  // older pm: no output = ok
+    CHECK(!adb::parse_install_commit("Failure [INSTALL_FAILED_NO_MATCHING_ABIS: x]", &failure));
+    CHECK_EQ(failure, std::string("INSTALL_FAILED_NO_MATCHING_ABIS"));
+}
+
+void test_install_split_flow() {
+    section("install-split/happy-path-progress");
+    // Fake runner: answers like pm and "streams" the file in two chunks.
+    struct Recorder {
+        std::vector<std::string> commands;
+        std::vector<long long> progress;
+        std::size_t files = 0;
+    } rec;
+
+    const adb::StreamFn run = [&rec](const std::vector<std::string>& args,
+                                     const StreamOptions& options) {
+        const std::string cmd = args.back();
+        rec.commands.push_back(cmd);
+        ProcessResult r;
+        r.started = true;
+        r.exit_code = 0;
+        if (cmd.rfind("pm install-create", 0) == 0) {
+            r.output = "Success: created install session [777]";
+        } else if (cmd.rfind("pm install-write", 0) == 0) {
+            // emulate streaming: report half then all of the bytes
+            if (options.on_progress) {
+                options.on_progress(50, 100);
+                options.on_progress(100, 100);
+            }
+            if (options.stdin_file.empty()) return r;
+            r.output = "Success: streamed 100 bytes";
+            ++rec.files;
+        } else if (cmd.rfind("pm install-commit", 0) == 0) {
+            r.output = "Success";
+        }
+        return r;
+    };
+
+    std::vector<adb::InstallStep> steps;
+    const std::vector<adb::ApkEntry> apks = {
+        {"C:/g/base.apk", 1000},
+        {"C:/g/split_config.arm64_v8a.apk", 900},
+        {"C:/g/split_config.x86_64.apk", 4000},
+    };
+    const auto report = adb::install_split(
+        "127.0.0.1:40002", apks, true, run,
+        [&steps](const adb::InstallStep& step) { steps.push_back(step); });
+
+    CHECK(report.ok);
+    CHECK_EQ(report.code, std::string("ok"));
+    CHECK_EQ(report.written.size(), 2u);      // base + x86_64, arm skipped
+    CHECK_EQ(report.skipped.size(), 1u);
+    CHECK_EQ(report.total_bytes, 5000);
+    CHECK_EQ(rec.commands.size(), 4u);        // create + 2 writes + commit
+    CHECK_EQ(rec.commands[0].rfind("pm install-create", 0), std::size_t(0));
+    CHECK(!steps.empty());
+    CHECK_EQ(steps.front().label_en, std::string("creating the install session"));
+    CHECK_EQ(steps.back().done, 5000);        // progress ended at 100%
+    for (const auto& step : steps) {
+        CHECK(step.done <= step.total);
+    }
+
+    section("install-split/commit-failure-is-mapped");
+    const adb::StreamFn failing = [](const std::vector<std::string>& args,
+                                     const StreamOptions&) {
+        const std::string cmd = args.back();
+        ProcessResult r;
+        r.started = true;
+        if (cmd.rfind("pm install-create", 0) == 0) {
+            r.output = "Success: created install session [9]";
+        } else if (cmd.rfind("pm install-write", 0) == 0) {
+            r.output = "Success: streamed 10 bytes";
+        } else {
+            r.output = "Failure [INSTALL_FAILED_NO_MATCHING_ABIS: nope]";
+            r.exit_code = 1;
+        }
+        return r;
+    };
+    const auto arm_report = adb::install_split("s", {{"C:/g/base.apk", 10}}, true, failing, {});
+    CHECK(!arm_report.ok);
+    CHECK_EQ(arm_report.code, std::string("no-matching-abis"));
+    CHECK(contains(arm_report.message_ar, "ARM"));
+
+    section("install-split/bad-set-never-runs-adb");
+    bool ran = false;
+    const adb::StreamFn spy = [&ran](const std::vector<std::string>&, const StreamOptions&) {
+        ran = true;
+        return ProcessResult{};
+    };
+    const auto bad = adb::install_split("s", {{"C:/g/split_config.x86_64.apk", 10}}, true, spy, {});
+    CHECK(!bad.ok);
+    CHECK_EQ(bad.code, std::string("invalid-set"));
+    CHECK(!ran);
+
+    section("install-split/create-failure");
+    const adb::StreamFn create_fail = [](const std::vector<std::string>&,
+                                         const StreamOptions&) {
+        ProcessResult r;
+        r.started = true;
+        r.exit_code = 1;
+        r.output = "Failure [INSTALL_FAILED_INSUFFICIENT_STORAGE]";
+        return r;
+    };
+    const auto storage =
+        adb::install_split("s", {{"C:/g/base.apk", 10}}, true, create_fail, {});
+    CHECK(!storage.ok);
+    CHECK_EQ(storage.code, std::string("storage"));
+}
+
+// ---------------------------------------------------------------------------
+// Streaming runner: the child must really receive the bytes we report.
+// ---------------------------------------------------------------------------
+void test_stream_runner() {
+    section("process/stream-stdin-and-progress");
+#ifndef _WIN32
+    const std::string script = temp_path("eum-count-stdin.sh");
+    {
+        std::FILE* f = std::fopen(script.c_str(), "wb");
+        CHECK(f != nullptr);
+        if (f) {
+            std::fputs("#!/bin/sh\nwc -c\necho done\n", f);
+            std::fclose(f);
+        }
+    }
+    std::error_code ec;
+    std::filesystem::permissions(script, std::filesystem::perms::owner_all,
+                                 std::filesystem::perm_options::add, ec);
+
+    const std::string payload = temp_path("eum-payload.bin");
+    {
+        std::FILE* f = std::fopen(payload.c_str(), "wb");
+        CHECK(f != nullptr);
+        if (f) {
+            for (int i = 0; i < 40000; ++i) std::fputc('x', f);
+            std::fclose(f);
+        }
+    }
+
+    StreamOptions options;
+    options.stdin_file = payload;
+    options.chunk_bytes = 4096;
+    long long seen = 0;
+    long long reported_total = 0;
+    options.on_progress = [&](long long fed, long long total) {
+        seen = fed;
+        reported_total = total;
+    };
+    const ProcessResult r = run_capture_stream(script, {}, options);
+    CHECK(r.started);
+    CHECK_EQ(r.exit_code, 0);
+    CHECK(contains(r.output, "40000"));   // the child counted every byte
+    CHECK_EQ(seen, 40000);                // and so did the progress callback
+    CHECK_EQ(reported_total, 40000);
+
+    section("process/stream-missing-file");
+    StreamOptions bad;
+    bad.stdin_file = temp_path("eum-no-such-payload.bin");
+    const ProcessResult missing = run_capture_stream(script, {}, bad);
+    CHECK(!missing.error.empty());
+#else
+    CHECK(true);
+#endif
+}
+
 }  // namespace
 
 int main() {
@@ -1070,7 +1557,12 @@ int main() {
     test_process_runner();
     test_qmp_protocol();
     test_qmp_socket();
+    test_quickboot_over_qmp();
     test_launcher_channels();
+    test_quickboot();
+    test_split_apks();
+    test_install_split_flow();
+    test_stream_runner();
     std::printf("\n%d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
 }

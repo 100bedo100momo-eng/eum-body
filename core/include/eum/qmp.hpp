@@ -64,6 +64,11 @@ public:
 
     bool negotiated() const { return negotiated_; }
 
+    // Reply timeout. savevm on a multi-GB guest writes the whole RAM image
+    // before QMP answers, so Quick Boot raises this above the 10 s default.
+    void set_timeout_ms(int ms) { timeout_ms_ = ms > 0 ? ms : 10000; }
+    int timeout_ms() const { return timeout_ms_; }
+
 private:
     QmpReply read_reply(long long want_id, std::string* error);
 
@@ -71,6 +76,7 @@ private:
     bool negotiated_ = false;
     long long next_id_ = 1;
     std::vector<json::Value> events_;
+    int timeout_ms_ = 10000;
 };
 
 // Opens a TCP connection to a QMP server (QEMU started with

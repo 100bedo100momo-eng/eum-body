@@ -40,6 +40,8 @@ struct QemuPlan {
 
     std::string command_line() const;
     std::string summary_json() const;
+    // All note texts joined (English), for tests and the "why" line in the UI.
+    std::string notes_text() const;
 };
 
 QemuPlan build_plan(const VmConfig& c, const HostFacts& h);

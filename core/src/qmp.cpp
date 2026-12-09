@@ -45,7 +45,7 @@ QmpReply QmpClient::read_reply(long long want_id, std::string* error) {
 
     for (;;) {
         std::string line;
-        if (!transport_.read_line(&line, 10000, error)) {
+        if (!transport_.read_line(&line, timeout_ms_, error)) {
             return reply;
         }
         reply.raw = trim_ws(line);

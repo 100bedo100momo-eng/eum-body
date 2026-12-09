@@ -6,7 +6,7 @@
 |---|---|
 | **الواجهة** | Win32 أصلية (`eum_ui.exe`) — بدون Qt، بدون .NET، بدون أي DLL خارجي |
 | **الـ Core** | C++20، صفر اعتماديات خارجية (JSON مكتوب عندنا) |
-| **الاختبارات** | **284 فحص** — ناجحة على g++ (Linux/CI) وMSVC (Windows/CI) |
+| **الاختبارات** | **416 فحص** — ناجحة على g++ (Linux/CI) وMSVC (Windows/CI) |
 | **الترخيص** | Apache-2.0 للكود، مع التزامات QEMU GPLv2 موثّقة |
 
 ---
@@ -19,7 +19,7 @@
 | 2 | "60 FPS على Low-end" غير واقعي | إعادة معايرة `estimate_fps_ceiling()` لموديل **native x86_64** (مفيش عقوبة ترجمة) + تحتلفئات واضحة لكل فئة جهاز |
 | 3 | "RAM < 3GB" مستحيل على Balanced | Low بيتحول تلقائيًا لـ 1792MB على أجهزة ≤ 6GB، وموديل الذاكرة بقى **2968MB** لـ Low (تحت 3 جيجا فعليًا) |
 | 4 | "Input < 10ms" ملتبس | فصلنا الرقمين صراحةً: إدخال→تطبيق **~1.6ms** (مقيس) vs **glass-to-photon 20–60ms** (بطبيعة vsync) |
-| 5 | Quick Boot بيبوظ بصمت | `config_hash()` + `SnapshotMeta` — أي تغيير في الأنوية/الذاكرة/GPU **يبطّل** الـ snapshot ويُعلن الإقلاع البارد، والـ snapshot بيتكتب بس بعد جلسة > 30 ثانية |
+| 5 | Quick Boot بيبوظ بصمت | **savevm/loadvm حقيقي عبر QMP** (`docs/14`): أي تغيير في الأنوية/الذاكرة/GPU **يبطّل** الـ snapshot ويُعلن الإقلاع البارد، الـ snapshot بيتكتب بس بعد جلسة > 30 ثانية، وزمن الاستئناف **مقيس ومعروض** مقابل ميزانية 10 ثواني |
 | 6 | توافق كروت الشاشة | `gpu_fallback_chain()` — سلسلة مرتّبة (Vulkan/D3D11 gfxstream → virgl) مع سبب لكل خطوة |
 | 7 | إنذارات Antivirus | بناء reproducible (`/Brepro`, صفر packers) + static CRT (مفيش DLLs مشبوهة) + توقيع في `package.ps1` |
 | 8 | صور ضخمة | ميزانية الحجم مثبتة في `package.ps1` (يفشل لو > 1.5GB) + `docs/03` قائمة حذف مفصّلة |
@@ -35,8 +35,8 @@
 | الملف | إيه هو |
 |---|---|
 | `eum_ui.exe` | الواجهة الكاملة: تشغيل، **صفحة تطبيقات وتسطيب APK بالسحب والإفلات**، محرر أزرار بالسحب، إعدادات، تشخيص، HUD |
-| `eum.exe` | CLI: `doctor` / `plan` / `keymap` / `abi` / `bench` / `lat` / `apk` |
-| `eum_tests.exe` | 284 فحص — تقدر تشغّله بنفسك |
+| `eum.exe` | CLI: `doctor` / `plan` / `keymap` / `abi` / `bench` / `lat` / `apk` / `quickboot` |
+| `eum_tests.exe` | 416 فحص — تقدر تشغّله بنفسك |
 
 **مفيش تثبيت مطلوب**: static CRT، مفيش VC++ redist، مفيش Qt DLLs. شغّل `eum_ui.exe` مباشرة.
 
@@ -45,6 +45,7 @@
 .\eum.exe doctor --ar        # تشخيص بالعربي
 .\eum.exe plan --preset balanced --image C:\EUM\images\system.qcow2
 .\eum.exe abi "x86_64,x86"   # بوابة قرار ج
+.\eum.exe quickboot status --port 40000
 ```
 
 ## 3) إيه اللي لسه محتاج حاجات خارجية
@@ -73,22 +74,46 @@
 
 ---
 
-### تسطيب APK (سحب وإفلات)
+### Quick Boot (savevm عند الخروج، استئناف مقيس < 10 ثواني)
 
-صفحة **التطبيقات و APK** في الواجهة: اسحب ملف `.apk` على النافذة (أو اختار ملف)
-→ بيتسطّب جوه أندرويد عبر `adb` والـ hostfwd بتاع الـ VM. مفيش سكربتات ولا خطوات
-يدوية، وكل رسالة فشل مترجمة (خصوصًا `INSTALL_FAILED_NO_MATCHING_ABIS` للـ APK
-اللي ARM بس = قرار ج).
+قفل الـ VM = `stop → savevm quickboot → cont` عبر QMP؛ تشغيلها تاني =
+`info snapshots → stop → loadvm quickboot → cont` مع **قياس الزمن وعرضه**.
+التفاصيل الكاملة: [`docs/14-quick-boot.md`](docs/14-quick-boot.md).
 
 ```bash
-eum apk install "C:\games\game.apk"     # نفس العملية من الـ CLI
-eum apk list                             # التطبيقات المتسطّبة
-eum apk install game.apk --dry-run        # اطبع أوامر adb بدون تنفيذ
+eum quickboot save   --port 40000 --session-ms 90000   # حفظ فوري (لو الجلسة > 30 ثانية)
+eum quickboot status --port 40000                      # الـ snapshots على الـ VM
+eum quickboot drop   --port 40000                      # مسح الـ snapshot
+```
+
+* `config_hash` بيحمي من استئناف حالة مش مطابقة للإعداد الحالي (أنوية/ذاكرة/GPU/دقة).
+* جلسة < 30 ثانية = مفيش snapshot (عن قصد: الضيف لسه ما خلّصش إقلاع).
+* الاستئناف بيتم عبر QMP مش `-loadvm` على سطر الأوامر، عشان snapshot
+  ناقص يعمل إقلاع بارد بدل ما يمنع الـ VM من إنها تقلع.
+
+---
+
+### تسطيب APK (سحب وإفلات + Split APKs + شريط تقدّم حقيقي)
+
+صفحة **التطبيقات و APK**: اسحب `.apk` واحد أو حزمة كاملة
+(`base.apk` + `split_config.*.apk`) → بيتسطّبوا في **جلسة pm واحدة**
+(`install-create → install-write × N → install-commit`) جوه أندرويد عبر adb.
+
+* أجزاء ARM (`arm64_v8a`, `armeabi-v7a`) **بتتخطى قبل الرفع** — مفيش
+  `INSTALL_FAILED_NO_MATCHING_ABIS` مفاجئ (قرار ج).
+* الشريط بيتحرك بعدد البايتات اللي اتسلّمت فعلًا لـ `adb exec-in`، مش مؤقت.
+* كل رسالة فشل مترجمة (`docs/13-apk-install.md`).
+
+```bash
+eum apk install "C:\games\game.apk"                 # ملف واحد
+eum apk install base.apk split_config.x86_64.apk    # حزمة
+eum apk install --dir "C:\dumps\mygame"             # كل *.apk في مجلد
+eum apk install game.apk --dry-run                  # اطبع أوامر pm بدون تنفيذ
+eum apk list                                        # التطبيقات المتسطّبة
 ```
 
 المتطلبات: `platform-tools\adb.exe` جنب الـ exe (أو `EUM_ADB`)، وصورة فيها
 `service.adb.tcp.port=5555` (مضبوط في `android/device/eum/props.mk`).
-التفاصيل وأكواد الفشل في `docs/13-apk-install.md`.
 
 ---
 
@@ -102,10 +127,12 @@ eum_tests.exe           ─┘        │
                                   ├─ keymap: بروفايلات + حساسية لكل scope + بوابة الماكرو
                                   ├─ input: RAW → ring (13ns) → virtio-input
                                   ├─ vmm: سطر QEMU + config_hash + snapshot
+                                  ├─ quickboot: savevm/loadvm عبر QMP + ميزانية 10 ثواني
+                                  ├─ adb: install-create/write/commit + فلترة أجزاء ARM
                                   └─ diagnostics: تقرير ثنائي اللغة مع أوامر جاهزة للنسخ
 ```
 
-تفاصيل أكتر: [`docs/01-feasibility-report.md`](docs/01-feasibility-report.md) · [`docs/02-architecture.md`](docs/02-architecture.md) · [`docs/10-windows-build-and-release.md`](docs/10-windows-build-and-release.md)
+تفاصيل أكتر: [`docs/01-feasibility-report.md`](docs/01-feasibility-report.md) · [`docs/02-architecture.md`](docs/02-architecture.md) · [`docs/13-apk-install.md`](docs/13-apk-install.md) · [`docs/14-quick-boot.md`](docs/14-quick-boot.md) · [`docs/10-windows-build-and-release.md`](docs/10-windows-build-and-release.md)
 
 ---
 

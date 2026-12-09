@@ -12,9 +12,12 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include <functional>
 #include <string>
 #include <string_view>
 #include <vector>
+
+#include "eum/process.hpp"
 
 namespace eum {
 namespace adb {
@@ -84,6 +87,110 @@ std::vector<std::string> new_packages(const std::vector<std::string>& before,
 
 std::string trim(std::string_view text);
 std::vector<std::string> split_lines(std::string_view text);
+
+// ---------------------------------------------------------------------------
+// Split APK sets (App Bundle derived APKs: base.apk + split_config.*.apk)
+//
+// A modern store app is not one APK, and a game bundle usually ships every ABI
+// it supports. Installing an arm64 split on an x86_64 guest is pointless (and
+// makes pm fail with NO_MATCHING_ABIS), so the set is filtered before we push
+// anything.
+// ---------------------------------------------------------------------------
+enum class SplitKind { Base, Abi, Density, Language, Feature, Unknown };
+
+inline const char* split_kind_key(SplitKind k) {
+    switch (k) {
+        case SplitKind::Base: return "base";
+        case SplitKind::Abi: return "abi";
+        case SplitKind::Density: return "density";
+        case SplitKind::Language: return "language";
+        case SplitKind::Feature: return "feature";
+        case SplitKind::Unknown: break;
+    }
+    return "unknown";
+}
+
+struct ApkEntry {
+    std::string path;    // host path
+    long long size = 0;  // bytes; the caller stats the file so this stays pure
+};
+
+struct SplitFile {
+    ApkEntry entry;
+    std::string name;       // file name, no directory
+    SplitKind kind = SplitKind::Unknown;
+    std::string qualifier;  // "x86_64", "xxhdpi", "en", ""
+    bool selected = false;
+};
+
+struct SplitSet {
+    std::vector<SplitFile> files;
+
+    // Returns false when the file is not an APK or duplicates an existing name.
+    bool add(const ApkEntry& entry, std::string* error = nullptr);
+    // Exactly one base and every other file classifiable.
+    bool valid(std::string* error) const;
+    void resolve();  // fills SplitFile::selected
+    long long total_bytes() const;
+    long long selected_bytes() const;
+    std::vector<std::string> skipped_names() const;
+    std::string summary_en() const;
+};
+
+SplitKind classify_split(const std::string& name, std::string* qualifier);
+bool abi_is_arm(const std::string& qualifier);
+bool abi_is_x86(const std::string& qualifier);
+
+// ---------------------------------------------------------------------------
+// Install session: `pm install-create` -> one `install-write` per split (the
+// APK is streamed through stdin, which is what gives us real progress) ->
+// `pm install-commit`. This is the same transaction bundletool performs.
+// ---------------------------------------------------------------------------
+std::vector<std::string> install_create_args(const std::string& serial, long long total_bytes,
+                                             bool grant_permissions);
+std::vector<std::string> install_write_args(const std::string& serial, const std::string& session,
+                                            const std::string& name, long long size);
+std::vector<std::string> install_commit_args(const std::string& serial, const std::string& session);
+
+// "Success: created install session [1234567]" -> "1234567"; "" when absent.
+std::string parse_install_session(const std::string& output);
+// Returns true on success, otherwise fills failure_code (e.g. INSTALL_FAILED_*).
+bool parse_install_commit(const std::string& output, std::string* failure_code);
+
+struct InstallRequest {
+    std::string adb;     // resolved adb path (not used by the pure function)
+    std::string serial;  // "127.0.0.1:40002"
+    std::vector<ApkEntry> apks;
+    bool grant_permissions = true;
+};
+
+struct InstallStep {
+    int index = 0;          // 0 = create, 1..n = writes, n+1 = commit
+    long long done = 0;     // bytes delivered so far (across the whole set)
+    long long total = 0;    // total bytes that will be delivered
+    std::string label_en;
+    std::string label_ar;
+};
+
+struct InstallReport {
+    bool ok = false;
+    std::string code;  // ok / invalid-set / no-session / write / commit / no-matching-abis
+    std::string message_en;
+    std::string message_ar;
+    std::string detail;
+    std::vector<std::string> written;  // split names that were pushed
+    std::vector<std::string> skipped;  // splits refused before pushing (ARM)
+    long long total_bytes = 0;
+};
+
+// The process runner is injected so the whole transaction is unit-testable
+// without adb (tests feed canned output and record progress callbacks).
+using StreamFn = std::function<ProcessResult(const std::vector<std::string>& args,
+                                             const StreamOptions& options)>;
+
+InstallReport install_split(const std::string& serial, const std::vector<ApkEntry>& apks,
+                            bool grant_permissions, const StreamFn& run,
+                            const std::function<void(const InstallStep&)>& on_step);
 
 }  // namespace adb
 }  // namespace eum

@@ -1,43 +1,56 @@
-# 13 — تسطيب APK من الواجهة (سحب وإفلات + adb)
+# 13 — تسطيب APK: ملف واحد، أو حزمة Split كاملة، بشريط تقدّم حقيقي
 
-> الهدف: المستخدم يسحب ملف `.apk` على نافذة EUM (أو يختار ملف) وخلاص يتسطّب جوه
-> أندرويد — من غير ما يفتح CMD ولا يعرف حاجة عن adb.
+> الهدف: المستخدم يسحب ملف `.apk` (أو حزمة `base.apk` + `split_config.*.apk`) على
+> نافذة EUM وخلاص يتسطّب جوه أندرويد — من غير CMD، ومن غير ما يشوف «63%» وهمية.
+> كل نسبة في الشريط بتتقاس بعدد بايتات اتسلّمت فعلًا لـ adb.
 
 ---
 
 ## 1) إزاي بيشتغل
 
 ```
-[اسحب .apk] → واجهة EUM → adb.exe → TCP 127.0.0.1:<adb_port> → QEMU hostfwd
-                                              → guest 5555 (adbd) → pm install
+[اسحب APK / حزمة] → واجهة EUM → adb.exe → TCP 127.0.0.1:<adb_port> → QEMU hostfwd
+                                    │            → guest 5555 (adbd)
+                                    └─ pm install-create -S <total>
+                                       pm install-write -S <size> <session> <name> -   ← البايتات من stdin
+                                       pm install-commit <session>
 ```
 
-* الـ UI بيشغّل `adb connect 127.0.0.1:<adb_port>` وبعدين
-  `adb -s 127.0.0.1:<adb_port> install -r -t -g "<file>"`.
-* `<adb_port>` = `40000 + instance_index*4 + 2` (كل instance ليه بورت لوحده،
-  فمفيش تعارض لو شغّلت أكتر من VM).
+* التسطيب بيتم في **جلسة واحدة** (`install-create` → `install-write` × N →
+  `install-commit`). دي نفس المعاملة اللي bundletool بيعملها، وAndroid بيرفض
+  التسطيب من غيرها لو الـ APK جاي من App Bundle.
+* كل جزء بيتدفع عبر **stdin** لأمر `pm install-write` (بـ `adb exec-in`، مش
+  `adb shell`: الـ shell بيترجم CR/LF على بعض نسخ ويندوز وده يخرّب الملف).
+  احنا اللي بنكتب البايتات، فبنعرف بالظبط كام بايت اتسلّم → الشريط حقيقي.
+* `<adb_port>` = `40000 + instance_index*4 + 2` (كل instance ليه بورت لوحده).
 * `-r` يستبدل نسخة موجودة ويحتفظ بالبيانات، `-t` يسمح بـ test APKs،
-  `-g` يدّي صلاحيات الـ runtime على طول (مهم للعب من غير ما تلمس شاشة
-  الصلاحيات بإيدك).
+  `-g` يدّي صلاحيات الـ runtime على طول.
 * بعد التسطيب بيتأكد من `pm list packages -3` مش بس كلام adb.
 
-**مفيش أي حاجة سحرية:** لو adb رجّع `Failure [...]` بنعرض الكود وبنترجمه
-لرسالة مفهومة. مفيش شريط تقدّم كدّاب.
+**مفيش أي حاجة سحرية:** لو `pm` رجّع `Failure [...]` بنعرض الكود وبنترجمه
+لرسالة مفهومة، والـ log بيوريك نص adb الخام.
 
 ---
 
-## 2) المتطلبات
+## 2) الحزم (Split APKs)
 
-| المطلوب | إزاي |
-|---|---|
-| `adb.exe` | حط `platform-tools\adb.exe` جنب `eum_ui.exe` (أو جوه `platform-tools\`)، أو اضبط `EUM_ADB=<full path>` |
-| adbd بيسمع على TCP | الـ image لازم يكون فيه `service.adb.tcp.port=5555` — مضبوط في `android/device/eum/props.mk` |
-| VM شغالة | التسطيب بيحصل جوه جهاز شغال؛ لو مفيش VM هايطلع تنبيه |
-| USB debugging | على images userdebug مقفول بالـ default على إنه مسموح؛ لو ظهر `unauthorized` اقبل التصريح جوه أندرويد |
+أي تطبيق من App Bundle بييجي كذا ملف:
 
-`adb` مش جزء من الـ installer (رخصة platform-tools = Apache-2.0، بس حجمها
-~10MB ومش محتاجة تكون معانا). لو مش موجود الواجهة بتقول المسار المتوقع
-وبتدّي الحل بدل ما تفشل بصمت.
+```
+base.apk                     ← الكود والمانيفست (لازم)
+split_config.x86_64.apk      ← مكتبات x86_64  ✅ بيتسطّب
+split_config.arm64_v8a.apk   ← مكتبات ARM      ⛔ بيتخطى (قرار ج)
+split_config.xxhdpi.apk      ← موارد الشاشة    ✅
+split_config.en.apk          ← موارد اللغة     ✅
+split_feature_levels.apk     ← ميزة (Feature)  ✅
+```
+
+* الفلترة بتحصل **قبل** ما نرفع حاجة: `adb::classify_split()` بتقرا اسم الملف،
+  و`SplitSet::resolve()` بيختار كل حاجة إلا أجزاء ARM.
+* جزء ARM على جهاز x86_64 كان هيفشّل التسطيب كله بـ
+  `INSTALL_FAILED_NO_MATCHING_ABIS`؛ دلوقتي بيتخطى ومعروض في الواجهة
+  («Skipped ARM splits») وفي الـ CLI (`[skip] ...`).
+* لازم `base.apk` واحد بالظبط في المجموعة، وإلا بنرفض قبل أي أمر adb.
 
 ---
 
@@ -45,55 +58,63 @@
 
 صفحة **التطبيقات و APK** فيها:
 
-* مربع كبير: **اسحب ملف هنا** أو زرار **اختار APK** (dialog مع فلتر `*.apk`).
-* **تثبيت** (بيشتغل لما يكون فيه ملف + VM). السحب نفسه بيعتبر «تسطيب فورًا».
+* مربع كبير: **اسحب ملف هنا** أو زرار **اختار APK** — الـ dialog بيسمح
+  **باختيار متعدد** (Ctrl/Shift) عشان تختار base + splits مع بعض.
+* **تثبيت** (بيشتغل لما يكون فيه ملفات + VM). السحب نفسه بيعتبر «تسطيب فورًا»،
+  ولو رميت مجموعة ملفات مرة واحدة بيتسطّبوا في جلسة واحدة.
+* **شريط تقدّم حقيقي**: النسبة = بايتات اتكتبت في stdin ÷ إجمالي الحجم المختار،
+  وتحته `1.2 MiB / 2.6 MiB · pushing base.apk`. الشريط بيقف عند 100% بس لما
+  `install-commit` يرجع `Success`.
 * **تحديث القائمة**: بيقرا `pm list packages -3` وبيطبعهم في الـ log.
 * log حقيقي لآخر الأحداث + السطر اللي فيه مسار adb اللي اتختار.
 * ملاحظة ثابتة تحت: ملفات ARM-only مرفوضة بالتصميم (قرار ج).
-
-السحب والإفلات بيشتغل على النافذة كلها (`WM_DROPFILES` + `DragAcceptFiles`)،
-ولو رميت أكتر من ملف بياخد أول `.apk` ويسيب الباقي.
 
 ---
 
 ## 4) من سطر الأوامر
 
 ```bash
-eum apk install "C:\games\game.apk"          # وصل + سطّب
-eum apk install game.apk --port 40002        # بورت instance معيّن
-eum apk install game.apk --dry-run           # اطبع أوامر adb بدون تنفيذ
-eum apk install game.apk --json              # نتيجة JSON للـ automation
-eum apk list                                 # التطبيقات الخارجة المتسطّبة
-eum apk connect                              # اختبار الوصول لـ adbd
+eum apk install "C:\games\game.apk"                 # ملف واحد
+eum apk install base.apk split_config.x86_64.apk    # حزمة بأجزائها
+eum apk install --dir "C:\dumps\mygame"             # كل *.apk في المجلد
+eum apk install --dir C:\dumps\mygame --dry-run     # اطبع أوامر pm بدون تنفيذ
+eum apk install game.apk --port 40002 --json        # instance معيّن + JSON
+eum apk list                                        # التطبيقات المتسطّبة
+eum apk connect                                     # اختبار الوصول لـ adbd
 ```
 
-أكواد الخروج: `0` نجاح، `2` استخدام غلط، `3` adb مش موجود، `4` مفيش جهاز،
-`5` مدير الحزم رفض الـ APK.
+الشريط في الـ CLI بيتطبع على نفس السطر (بـ `\r`) لو الطرفية TTY، وكل 10% لو
+المخرجات متحوّلة لملف.
+
+أكواد الخروج: `0` نجاح، `2` استخدام غلط/مجموعة غير صالحة، `3` adb مش موجود،
+`4` مفيش جهاز، `5` مدير الحزم رفض.
 
 ---
 
-## 5) أكواد الفشل اللي بنترجمها
+## 5) المتطلبات
+
+| المطلوب | إزاي |
+|---|---|
+| `adb.exe` | حط `platform-tools\adb.exe` جنب `eum_ui.exe` (أو جوه `platform-tools\`)، أو اضبط `EUM_ADB=<full path>` |
+| adbd بيسمع على TCP | الـ image لازم يكون فيه `service.adb.tcp.port=5555` — مضبوط في `android/device/eum/props.mk` |
+| VM شغالة | التسطيب بيحصل جوه جهاز شغال؛ لو مفيش VM هايطلع تنبيه |
+| `adb exec-in` | نسخة platform-tools حديثة (30+، 2020). لو الـ adb قديم جدًا التسطيب هيفشل بخطأ واضح |
+
+---
+
+## 6) أكواد الفشل اللي بنترجمها
 
 | كود adb | اللي بيحصل | الرسالة |
 |---|---|---|
 | `INSTALL_FAILED_NO_MATCHING_ABIS` | APK فيه ARM بس | **قرار ج**: مفيش ترجمة ARM، فمش هيتسطّب |
 | `INSTALL_FAILED_INSUFFICIENT_STORAGE` | مساحة الضيف خلصت | كبّر قرص البيانات |
-| `INSTALL_FAILED_VERSION_DOWNGRADE` / `UPDATE_INCOMPATIBLE` | نسخة أقدم أو توقيع مختلف | اعمل uninstall الأول |
-| `INSTALL_PARSE_FAILED_*` / `INVALID_APK` | ملف ناقص أو مش APK | نزّله تاني |
-| `INSTALL_FAILED_OLDER_SDK` | محتاج أندرويد أحدث من API 30 | مفيش حل غير صورة أحدث |
-| `INSTALL_FAILED_USER_RESTRICTED` | «تطبيقات مجهولة» مقفول | افتح الإعداد جوه أندرويد |
-| `error: no devices` / `unauthorized` | adbd مش متاح أو مش مصرّح | اتأكد من `service.adb.tcp.port` واقبل التصريح |
+| `INSTALL_FAILED_VERSION_DOWNGRADE` | النسخة أقدم من المتسطّبة | شيل القديم الأول أو حط APK أحدث |
+| `INSTALL_FAILED_INVALID_APK` | الملف تالف/مش APK | الملف ناقص تحميل |
+| `INSTALL_FAILED_USER_RESTRICTED` | التسطيب مقفول من الضيف | فعّل «التسطيب من مصادر غير معروفة» |
+| `INSTALL_FAILED_TEST_ONLY` | APK معمول debug | بيتخطى بـ `-t` (بنستخدمها دايمًا) |
+| `INSTALL_FAILED_OLDER_SDK` | APK لنسخة أندرويد أحدث | محتاج صورة أحدث من Android 11 |
+| `unauthorized` | الضيف لسه ما وافقش على التصريح | اقبل الـ debugging جوه أندرويد |
+| `no device` | adbd مش سامع | الـ image من غير `service.adb.tcp.port`، أو VM لسه بتقلع |
 
----
-
-## 6) اللي متحقق واللي لأ
-
-| البند | الحالة |
-|---|---|
-| منطق الأوامر وقراءة الردود | ✅ **متغطي باختبارات** (`adb/*` في `core/tests`) |
-| تشغيل adb حقيقي كـ subprocess | ✅ **متجرب** على لينكس بـ fake `adb` script (نفس كود التشغيل) |
-| الـ UI (سحب/إفلات/أزرار/thread) | ✅ بيترجم لـ `eum_ui.exe` — ❌ **متحققش** على ويندوز هنا |
-| التسطيب على جهاز أندرويد حقيقي | ❌ محتاج VM شغالة + `adb` + image فيها adbd على TCP |
-
-الخطوة الأخيرة على أي جهاز فينا: شغّل الـ VM، اسحب APK، وشوف الـ log.
-لو ظهر `no-device` فالمشكلة في الصورة (خاصية adbd) مش في البرنامج.
+جدول الترجمة نفسه في الكود: `core/src/adb.cpp` (`failure_from_code`)، ومتغطي
+باختبارات في `core/tests/test_main.cpp`.

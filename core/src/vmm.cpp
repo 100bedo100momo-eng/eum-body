@@ -207,13 +207,19 @@ QemuPlan build_plan(const VmConfig& c, const HostFacts& h) {
     add(plan, "-rtc");
     add(plan, "base=utc,clock=host");
 
+    // Quick Boot restore is done over QMP (stop -> loadvm -> cont) immediately
+    // after launch, not with -loadvm on the command line. Two reasons:
+    //   1. -loadvm makes QEMU exit if the snapshot is missing, so a stale
+    //      metadata file would leave the user with a VM that refuses to start;
+    //   2. only the QMP path can measure the restore time and report it
+    //      honestly ("resumed in 3.2 s") instead of assuming it was fast.
     if (c.quickboot && c.snapshot_available) {
-        add(plan, "-loadvm");
-        add(plan, "quickboot");
         plan.notes.push_back(note(
             "boot.quickboot",
-            "Quick Boot: resumes the saved VM state (skips the Android boot).",
-            "الإقلاع السريع: بيكمل من حالة محفوظة (بدون إقلاع أندرويد كامل)."));
+            "Quick Boot: EUM restores the saved VM state over QMP right after launch "
+            "(stop -> loadvm quickboot -> cont) and reports the measured resume time.",
+            "الإقلاع السريع: EUM بيرجّع الحالة المحفوظة عبر QMP بعد التشغيل مباشرة "
+            "(stop ← loadvm quickboot ← cont) وبيقول زمن الاستئناف الحقيقي."));
     } else if (c.quickboot) {
         plan.notes.push_back(note(
             "boot.cold",
@@ -245,6 +251,15 @@ std::string QemuPlan::command_line() const {
     ss << quote(exe);
     for (const auto& a : args) ss << ' ' << quote(a);
     return ss.str();
+}
+
+std::string QemuPlan::notes_text() const {
+    std::string out;
+    for (const auto& n : notes) {
+        out += n.message_en;
+        out += '\n';
+    }
+    return out;
 }
 
 std::string QemuPlan::summary_json() const {

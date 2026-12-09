@@ -92,7 +92,7 @@ struct VmConfig {
     std::string shared_dir;
     std::string pipe_prefix = "eum";
     // Set by the launcher after checking the snapshot metadata; build_plan only
-    // emits -loadvm when this is true (otherwise it plans a cold boot).
+    // tells the launcher to restore over QMP (otherwise it cold boots).
     bool snapshot_available = false;
 };
 
