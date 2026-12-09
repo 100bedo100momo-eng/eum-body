@@ -4,6 +4,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstdio>
+#include <filesystem>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -40,6 +41,12 @@ const char* g_section = "";
 void section(const char* name) {
     g_section = name;
     std::printf("- %s\n", name);
+}
+
+// Portable temp path: the suite must pass on Windows too, where "/tmp" does
+// not exist (this exact bug made the MSVC test job fail).
+std::string temp_path(const char* name) {
+    return (std::filesystem::temp_directory_path() / name).string();
 }
 
 bool contains(const std::string& hay, const std::string& needle) {
@@ -167,7 +174,7 @@ void test_keymap() {
         CHECK(has_blocking(v));
 
         std::string error;
-        CHECK(!save_profile("/tmp/eum-should-not-exist.json", cheat, error));
+        CHECK(!save_profile(temp_path("eum-should-not-exist.json"), cheat, error));
         CHECK(!error.empty());
     }
     {
@@ -520,7 +527,7 @@ void test_decision_c_gates() {
         h.physical_cores = 8;
         h.ram_available_mb = 12 * 1024;
         VmConfig c = make_config(h, Preset::Balanced);
-        c.overlay_dir = "/tmp";
+        c.overlay_dir = std::filesystem::temp_directory_path().string();
         c.instance_name = "snaptest";
         c.instance_index = 7;
         std::remove(snapshot_meta_path(c).c_str());
