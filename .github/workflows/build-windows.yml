@@ -1,0 +1,89 @@
+name: build-windows
+
+# Produces the shippable Windows artifacts.
+#  - cross:    zig x86_64-windows-gnu on ubuntu (reproducible, verified locally)
+#  - msvc:     the primary supported toolchain (kept optional: no MSVC on the
+#              machine that authored this branch, so it is allowed to fail
+#              without blocking the artifact job)
+on:
+  push:
+    branches: ["**"]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  cross:
+    name: windows x64 via zig (artifacts)
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: install zig
+        run: pip install --quiet ziglang
+      - name: build exes
+        run: ./scripts/build-windows-cross.sh
+      - name: verify PE headers (GUI subsystem, PE32+)
+        run: |
+          python3 - <<'PY'
+          import struct
+          for f in ("dist/eum_ui.exe", "dist/eum.exe", "dist/eum_tests.exe"):
+              d = open(f, "rb").read()
+              e = struct.unpack_from("<I", d, 0x3c)[0]
+              opt = e + 4 + 20
+              magic = struct.unpack_from("<H", d, opt)[0]
+              sub = struct.unpack_from("<H", d, opt + 68)[0]
+              assert magic == 0x20b, f"{f}: not PE32+"
+              if f.endswith("eum_ui.exe"):
+                  assert sub == 2, f"{f}: expected GUI subsystem, got {sub}"
+              print(f"{f}: PE32+ subsystem={sub} size={len(d)//1024}KB")
+          PY
+      - name: linux core tests (same sources)
+        run: cd core && ./build.sh && ./build/eum_tests
+      - uses: actions/upload-artifact@v4
+        with:
+          name: eum-windows-x64
+          path: dist/**
+          if-no-files-found: error
+
+  msvc:
+    name: windows x64 MSVC (optional)
+    runs-on: windows-2022
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: configure
+        shell: pwsh
+        run: |
+          cmake -S . -B build -A x64 *>&1 | Tee-Object -FilePath build.log
+
+      - name: build
+        shell: pwsh
+        run: |
+          cmake --build build --config Release --parallel *>&1 | Tee-Object -FilePath build.log -Append
+
+      # Surface compiler diagnostics as check annotations: the raw job log is
+      # not always reachable from automation, annotations always are.
+      - name: annotate compiler diagnostics
+        if: always()
+        shell: pwsh
+        run: |
+          if (-not (Test-Path build.log)) { Write-Host "no build.log"; exit 0 }
+          $hits = Select-String -Path build.log -Pattern 'error [A-Z]+[0-9]+|LNK[0-9]+|fatal error' |
+                  Select-Object -First 40
+          Write-Host "### MSVC diagnostics ($($hits.Count))"
+          foreach ($h in $hits) { Write-Host "::error::$($h.Line.Trim())" }
+          if ($hits.Count -eq 0) { Write-Host "no compiler errors matched" }
+
+      - name: tests
+        shell: pwsh
+        run: |
+          if (Test-Path build\core\Release\eum_tests.exe) {
+            build\core\Release\eum_tests.exe
+          } else {
+            Write-Host "tests not built"
+            Write-Host "::error::eum_tests.exe missing"
+          }

@@ -1,0 +1,41 @@
+# build outputs
+build/
+build-*/
+dist/
+dist-qemu/
+dist-source/
+core/build/
+
+# generated artifacts
+*.o
+*.obj
+*.exe
+*.dll
+*.lib
+*.pdb
+*.ilk
+*.exp
+*.qcow2
+*.img
+*.iso
+*.tar.xz
+*.zip
+
+# soak / profiling output
+soak-*.csv
+*.etl
+*.pvrtrace
+
+# IDE / OS
+.vs/
+.vscode/
+.idea/
+*.user
+Thumbs.db
+desktop.ini
+.DS_Store
+
+# local profiles and keys (never commit user mapping profiles or certificates)
+profiles/
+*.pfx
+*.snk

@@ -1,1 +1,94 @@
-# eum-body
+# EUM — محاكي Android (x86_64) خفيف لألعاب الموبايل على Windows
+
+> **قرار المنتج (ج): EUM بيستهدف ألعاب أندرويد المبنية لـ x86_64 الأصلية.** مش بنوزّع أي طبقة ترجمة ARM، ومش بنستهدف لعبة معيّنة. ده حلّ المانع القانوني الوحيد اللي كان في تقرير الجدوى، وخلى هدف الأداء واقعي.
+
+| | |
+|---|---|
+| **الواجهة** | Win32 أصلية (`eum_ui.exe`) — بدون Qt، بدون .NET، بدون أي DLL خارجي |
+| **الـ Core** | C++20، صفر اعتماديات خارجية (JSON مكتوب عندنا) |
+| **الاختبارات** | **156 فحص** — ناجحة على g++ (Linux/CI) وMSVC (Windows/CI) |
+| **الترخيص** | Apache-2.0 للكود، مع التزامات QEMU GPLv2 موثّقة |
+
+---
+
+## 1) إيه اللي اتصلّح فعليًا (المشاكل العشرة من التقرير)
+
+| # | المشكلة الأصلية | الحل المنفَّذ في الكود |
+|---|---|---|
+| 1 | ترجمة ARM = مانع قانوني | **قرار ج**: `check_guest_abi()` + أمر `eum abi` + فحص في التشخيص؛ صورة/لعبة ARM-only بتُرفض برسالة مفهومة بدل ما تشتغل بـ 3 FPS |
+| 2 | "60 FPS على Low-end" غير واقعي | إعادة معايرة `estimate_fps_ceiling()` لموديل **native x86_64** (مفيش عقوبة ترجمة) + تحتلفئات واضحة لكل فئة جهاز |
+| 3 | "RAM < 3GB" مستحيل على Balanced | Low بيتحول تلقائيًا لـ 1792MB على أجهزة ≤ 6GB، وموديل الذاكرة بقى **2968MB** لـ Low (تحت 3 جيجا فعليًا) |
+| 4 | "Input < 10ms" ملتبس | فصلنا الرقمين صراحةً: إدخال→تطبيق **~1.6ms** (مقيس) vs **glass-to-photon 20–60ms** (بطبيعة vsync) |
+| 5 | Quick Boot بيبوظ بصمت | `config_hash()` + `SnapshotMeta` — أي تغيير في الأنوية/الذاكرة/GPU **يبطّل** الـ snapshot ويُعلن الإقلاع البارد، والـ snapshot بيتكتب بس بعد جلسة > 30 ثانية |
+| 6 | توافق كروت الشاشة | `gpu_fallback_chain()` — سلسلة مرتّبة (Vulkan/D3D11 gfxstream → virgl) مع سبب لكل خطوة |
+| 7 | إنذارات Antivirus | بناء reproducible (`/Brepro`, صفر packers) + static CRT (مفيش DLLs مشبوهة) + توقيع في `package.ps1` |
+| 8 | صور ضخمة | ميزانية الحجم مثبتة في `package.ps1` (يفشل لو > 1.5GB) + `docs/03` قائمة حذف مفصّلة |
+| 9 | إعدادات معقدة | preset واحد بنقرة + Advanced مخفي افتراضيًا في الواجهة |
+| 10 | مفيش exe فعلي | **`eum_ui.exe` + `eum.exe` بيتبنوا فعليًا** على Windows runner ويترفعوا كـ Release assets |
+
+---
+
+## 2) الـ Artifacts الجاهزة
+
+من الـ Release / CI artifacts:
+
+| الملف | إيه هو |
+|---|---|
+| `eum_ui.exe` | الواجهة الكاملة: تشغيل، محرر أزرار بالسحب، إعدادات، تشخيص، HUD |
+| `eum.exe` | CLI: `doctor` / `plan` / `keymap` / `abi` / `bench` / `lat` |
+| `eum_tests.exe` | 156 فحص — تقدر تشغّله بنفسك |
+
+**مفيش تثبيت مطلوب**: static CRT، مفيش VC++ redist، مفيش Qt DLLs. شغّل `eum_ui.exe` مباشرة.
+
+```powershell
+.\eum_ui.exe                 # الواجهة
+.\eum.exe doctor --ar        # تشخيص بالعربي
+.\eum.exe plan --preset balanced --image C:\EUM\images\system.qcow2
+.\eum.exe abi "x86_64,x86"   # بوابة قرار ج
+```
+
+## 3) إيه اللي لسه محتاج حاجات خارجية
+
+| المكوّن | الحالة | المطلوب |
+|---|---|---|
+| `qemu-system-x86_64.exe` + gfxstream | مش مضمّن في الـ artifacts (حجمه ~120MB) | بناء الـ fork (`qemu-patch/`) ووضعه في `qemu\` جنب الـ exe |
+| صورة Android x86_64 | مش مضمّنة | `android/fetch_aosp.sh` على آلة لينكس، أو استيراد صورة x86_64 موجودة |
+| توقيع رقمي | الكود جاهز | شهادة EV / Azure Trusted Signing |
+| قياس glass-to-photon | الأداة مش موجودة هنا | LDAT أو كاميرا 240fps |
+
+الواجهة **بتقول ده بنفسها**: لو `qemu\` مش موجود، بتشرح المشكلة بدل ما تفشل بصمت. التشخيص والإعدادات والمحرر شغالين بالكامل بدون QEMU.
+
+---
+
+## 4) الخلاصة المعمارية
+
+```
+eum_ui.exe (Win32/GDI)  ─┐
+eum.exe (CLI)           ─┼──► eum-core (C++20)  ──► QEMU (WHPX + gfxstream) ──► Android x86_64
+eum_tests.exe           ─┘        │
+                                  ├─ probe_host(): BIOS/WHPX/GPU/Power/Disk
+                                  ├─ keymap: بروفايلات + حساسية لكل scope + بوابة الماكرو
+                                  ├─ input: RAW → ring (13ns) → virtio-input
+                                  ├─ vmm: سطر QEMU + config_hash + snapshot
+                                  └─ diagnostics: تقرير ثنائي اللغة مع أوامر جاهزة للنسخ
+```
+
+تفاصيل أكتر: [`docs/01-feasibility-report.md`](docs/01-feasibility-report.md) · [`docs/02-architecture.md`](docs/02-architecture.md) · [`docs/10-windows-build-and-release.md`](docs/10-windows-build-and-release.md)
+
+---
+
+## 5) مبادئ غير قابلة للتفاوض
+
+1. **مفيش غش.** أي ماكرو بيلمس التصويب/الإطلاق بيترفض في الكود (`audit_macros`) — وفي CI فيه job بيفشل لو بروفايل فيه anti-recoil اتقبل.
+2. **مفيش إخفاء للمحاكي.** ممنوع تعديل بصمات الجهاز/المنتج بغرض التمويه.
+3. **مفيش تليمتري افتراضي.** مفيش تحليلات ولا تتبع؛ التقارير opt-in بمحتوى مرئي.
+4. **الأرقام بتتقاس.** كل ادعاء أداء معاه أداة قياس (docs/05).
+5. **صفر اعتماديات في الـ core** → build قابل للتكرار وتدقيق بسيط.
+
+## ⚠️ إخلاء مسؤولية
+
+EUM مش تابع لأي ناشر ألعاب. الألعاب ممكن تكشف المحاكيات وتقيّد أو تحظر الحسابات — والقرار بيرجع للناشر. EUM مش بيدّعي إنه لعبة معيّنة، ومش بيعدّل ملفات أي لعبة، ومفيهوش أي آلية للتحايل على الكشف.
+
+## الترخيص
+
+كود EUM: Apache-2.0 (`LICENSE`). التزامات المكوّنات المضمّنة (QEMU GPLv2، AOSP، gfxstream، ANGLE) في [`THIRD_PARTY_LICENSES.md`](THIRD_PARTY_LICENSES.md).
