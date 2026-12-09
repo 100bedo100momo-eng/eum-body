@@ -36,6 +36,15 @@ PRODUCT_PROPERTY_OVERRIDES += \
     ro.telephony.default_network=0 \
     persist.sys.strictmode.disable=true
 
+# --- Debug bridge (host APK install) ------------------------------------------
+# The "Apps / APK" page (and `eum apk install`) reach the guest through QEMU's
+# user-mode hostfwd: 127.0.0.1:<adb_port> -> guest 5555. adbd only listens on
+# TCP when service.adb.tcp.port is set, and nothing sets it on a plain AOSP
+# systemimage -- without this the installer reports "no device".
+PRODUCT_PROPERTY_OVERRIDES += \
+    service.adb.tcp.port=5555 \
+    persist.adb.tcp.port=5555
+
 # --- Networking (virtio-net NAT) ----------------------------------------------
 PRODUCT_PROPERTY_OVERRIDES += \
     wifi.interface=wlan0 \

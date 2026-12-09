@@ -10,6 +10,7 @@ core/build/
 *.o
 *.obj
 !release/v0.2.0/*.exe
+!release/v0.3.0/*.exe
 *.dll
 *.lib
 *.pdb
