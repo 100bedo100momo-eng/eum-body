@@ -6,7 +6,7 @@
 |---|---|
 | **الواجهة** | Win32 أصلية (`eum_ui.exe`) — بدون Qt، بدون .NET، بدون أي DLL خارجي |
 | **الـ Core** | C++20، صفر اعتماديات خارجية (JSON مكتوب عندنا) |
-| **الاختبارات** | **156 فحص** — ناجحة على g++ (Linux/CI) وMSVC (Windows/CI) |
+| **الاختبارات** | **284 فحص** — ناجحة على g++ (Linux/CI) وMSVC (Windows/CI) |
 | **الترخيص** | Apache-2.0 للكود، مع التزامات QEMU GPLv2 موثّقة |
 
 ---
@@ -34,9 +34,9 @@
 
 | الملف | إيه هو |
 |---|---|
-| `eum_ui.exe` | الواجهة الكاملة: تشغيل، محرر أزرار بالسحب، إعدادات، تشخيص، HUD |
-| `eum.exe` | CLI: `doctor` / `plan` / `keymap` / `abi` / `bench` / `lat` |
-| `eum_tests.exe` | 156 فحص — تقدر تشغّله بنفسك |
+| `eum_ui.exe` | الواجهة الكاملة: تشغيل، **صفحة تطبيقات وتسطيب APK بالسحب والإفلات**، محرر أزرار بالسحب، إعدادات، تشخيص، HUD |
+| `eum.exe` | CLI: `doctor` / `plan` / `keymap` / `abi` / `bench` / `lat` / `apk` |
+| `eum_tests.exe` | 284 فحص — تقدر تشغّله بنفسك |
 
 **مفيش تثبيت مطلوب**: static CRT، مفيش VC++ redist، مفيش Qt DLLs. شغّل `eum_ui.exe` مباشرة.
 
@@ -70,6 +70,25 @@
   باختبار ABI في `core/tests/test_main.cpp`.
 * `0002` = `audiodev wasapi`: shared/exclusive، نسخة واحدة للـ buffer، + capture.
 * اختبار يدوي بدون الـ UI: `python scripts/eum-input-send.py --tap 0.5 0.5`.
+
+---
+
+### تسطيب APK (سحب وإفلات)
+
+صفحة **التطبيقات و APK** في الواجهة: اسحب ملف `.apk` على النافذة (أو اختار ملف)
+→ بيتسطّب جوه أندرويد عبر `adb` والـ hostfwd بتاع الـ VM. مفيش سكربتات ولا خطوات
+يدوية، وكل رسالة فشل مترجمة (خصوصًا `INSTALL_FAILED_NO_MATCHING_ABIS` للـ APK
+اللي ARM بس = قرار ج).
+
+```bash
+eum apk install "C:\games\game.apk"     # نفس العملية من الـ CLI
+eum apk list                             # التطبيقات المتسطّبة
+eum apk install game.apk --dry-run        # اطبع أوامر adb بدون تنفيذ
+```
+
+المتطلبات: `platform-tools\adb.exe` جنب الـ exe (أو `EUM_ADB`)، وصورة فيها
+`service.adb.tcp.port=5555` (مضبوط في `android/device/eum/props.mk`).
+التفاصيل وأكواد الفشل في `docs/13-apk-install.md`.
 
 ---
 

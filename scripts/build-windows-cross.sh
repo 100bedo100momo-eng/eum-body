@@ -31,15 +31,22 @@ CORE_SRC=(
   core/src/vmm.cpp
   core/src/diagnostics.cpp
   core/src/platform/probe.cpp
+  core/src/adb.cpp
+  core/src/process.cpp
+  core/src/qmp.cpp
   core/src/platform/windows/input_win.cpp
   core/src/platform/windows/launcher_win.cpp
+  core/src/platform/windows/process_win.cpp
+  core/src/platform/windows/inputpipe_win.cpp
+  core/src/platform/windows/qmp_tcp_win.cpp
 )
 
 # audio_win.cpp is MSVC-only for now: it uses <wrl/client.h>, which the mingw
 # headers do not ship. The WASAPI sink is compiled by the CMake/MSVC build.
 FLAGS=(-target x86_64-windows-gnu -std=c++20 -O2 -DUNICODE -D_UNICODE
        -Icore/include -static -Wall -Wextra)
-LIBS=(-luser32 -lgdi32 -lshell32 -lole32 -ladvapi32 -lpsapi -luuid -lpowrprof)
+LIBS=(-luser32 -lgdi32 -lshell32 -lole32 -ladvapi32 -lpsapi -luuid -lpowrprof
+      -lws2_32 -lcomdlg32)
 
 mkdir -p dist
 

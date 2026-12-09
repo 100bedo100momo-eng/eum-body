@@ -32,6 +32,10 @@ struct QemuPlan {
     bool requires_emulator_fork = true;
     bool requires_patched_audio = false;
     bool requires_patched_input = false;
+    // Control/data channels the host side has to open after launch.
+    int qmp_port = 0;            // -qmp tcp:127.0.0.1:<qmp_port>,server,nowait
+    int adb_port = 0;            // hostfwd -> guest adbd 5555
+    std::string input_pipe;      // named pipe of the eum-input chardev
     std::vector<Issue> notes;
 
     std::string command_line() const;

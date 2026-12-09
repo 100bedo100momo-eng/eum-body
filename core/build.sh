@@ -18,7 +18,12 @@ SOURCES=(
   src/config.cpp
   src/vmm.cpp
   src/diagnostics.cpp
+  src/adb.cpp
+  src/process.cpp
+  src/qmp.cpp
   src/platform/probe.cpp
+  src/platform/posix/process_posix.cpp
+  src/platform/posix/qmp_tcp_posix.cpp
 )
 
 echo "[1/2] building eum CLI"

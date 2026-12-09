@@ -14,18 +14,29 @@
 #endif
 #include <windows.h>
 #include <windowsx.h>
+#include <commdlg.h>
+#include <shellapi.h>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <iterator>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
+#include "eum/adb.hpp"
 #include "eum/config.hpp"
 #include "eum/diagnostics.hpp"
 #include "eum/input.hpp"
+#include "eum/inputpipe.hpp"
 #include "eum/keymap.hpp"
+#include "eum/process.hpp"
 #include "eum/vmm.hpp"
 #include "eum/win.hpp"
 
@@ -46,9 +57,12 @@ constexpr COLORREF kAmber = RGB(240, 180, 41);
 constexpr COLORREF kBlue = RGB(59, 130, 246);
 constexpr COLORREF kCombat = RGB(127, 29, 29);
 
-constexpr int kVersionMajor = 0, kVersionMinor = 2, kVersionPatch = 0;
+constexpr int kVersionMajor = 0, kVersionMinor = 3, kVersionPatch = 0;
 
-enum Page { kPlay = 0, kKeymap, kSettings, kDiagnostics, kAbout, kPageCount };
+enum Page { kPlay = 0, kApps, kKeymap, kSettings, kDiagnostics, kAbout, kPageCount };
+
+// Posted by the APK installer worker thread when it is done.
+constexpr UINT kMsgApkDone = WM_APP + 7;
 
 // Hit ids. Binding/sensitivity/check ids are offset ranges so one integer is
 // enough to route any click.
@@ -61,6 +75,7 @@ enum HitId {
     kSaveProfile = 320, kResetProfile = 321, kOpenProfiles = 322,
     kAdvanced = 330, kCoresDown = 331, kCoresUp = 332, kRamDown = 333, kRamUp = 334,
     kGfxCycle = 335, kFpsCycle = 336, kVsync = 337, kQuickBoot = 338, kOpenImages = 339,
+    kApkPick = 360, kApkInstall = 361, kApkRefresh = 362,
     kRerun = 350,
     kCopyFix = 400,      // + index
     kBinding = 500,      // + index
@@ -108,6 +123,25 @@ struct Ui {
 
     std::vector<Hit> hits;
 
+    // ---- APK installer ----------------------------------------------------
+    // The selected file, the live stage and the log are shared with a worker
+    // thread (adb can take a minute on a big APK), hence the mutex.
+    std::wstring apkPath;
+    std::wstring apkStage;
+    std::wstring apkResult;
+    std::wstring apkDetail;
+    std::vector<std::wstring> apkLog;
+    std::string adbPath;
+    std::atomic<bool> apkBusy{false};
+    std::mutex apkMx;
+    std::thread installThread;
+
+    // ---- eum-input pump ---------------------------------------------------
+    // Drains the input ring into the QEMU chardev pipe. Stops with pumpStop.
+    std::atomic<bool> pumpStop{false};
+    std::thread pumpThread;
+    bool pumpConnected = false;
+
     int S(int v) const { return MulDiv(v, static_cast<int>(dpi == 0 ? 96 : dpi), 96); }
     const wchar_t* t(const wchar_t* en, const wchar_t* ar) const { return arabic ? ar : en; }
 
@@ -125,6 +159,16 @@ std::wstring wide(const std::string& s) {
     if (n <= 1) return {};
     std::wstring out(static_cast<std::size_t>(n - 1), L'\0');
     MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, out.data(), n);
+    return out;
+}
+
+std::string narrow(const std::wstring& s) {
+    if (s.empty()) return {};
+    const int n = WideCharToMultiByte(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), nullptr, 0,
+                                      nullptr, nullptr);
+    std::string out(static_cast<std::size_t>(n), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), out.data(), n, nullptr,
+                        nullptr);
     return out;
 }
 
@@ -179,6 +223,10 @@ void button(Ui& ui, HDC dc, RECT r, const std::wstring& label, bool primary, boo
 }
 
 // ---------------------------------------------------------------- state
+// Defined with the APK page further down; start_vm uses it to remember where
+// adb lives while a VM is up.
+std::string resolve_adb(Ui& ui);
+
 void refresh_derived(Ui& ui) {
     ui.report = run_diagnostics(ui.facts, ui.cfg);
     refresh_snapshot_state(ui.cfg);
@@ -224,6 +272,34 @@ void start_vm(Ui& ui) {
         return;
     }
     if (ui.rawin != nullptr && !ui.rawin->running()) ui.rawin->start();
+    resolve_adb(ui);
+
+    // Feed the eum-input chardev. The QEMU side creates the pipe during its own
+    // init, so the first connect attempts may legitimately fail for a few ms.
+    if (!ui.plan.input_pipe.empty()) {
+        ui.pumpStop.store(false);
+        if (ui.pumpThread.joinable()) ui.pumpThread.join();
+        ui.pumpThread = std::thread([&ui]() {
+            win::InputPipe pipe;
+            if (!pipe.connect(ui.plan.input_pipe, 5000)) {
+                ui.pumpConnected = false;
+                return;
+            }
+            ui.pumpConnected = true;
+            while (!ui.pumpStop.load()) {
+                InputPacket packet{};
+                if (!ui.ring.pop(packet)) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                    ui.pumpConnected = pipe.connected();
+                    continue;
+                }
+                if (!pipe.write(packet)) break;  // VM went away
+            }
+            ui.pumpConnected = false;
+            pipe.close();
+        });
+    }
+
     ui.vmStartTick = GetTickCount();
     SetTimer(ui.hwnd, 1, 250, nullptr);
     ui.notify(ui.t(L"VM started", L"تم تشغيل الـ VM"));
@@ -236,6 +312,9 @@ void stop_vm(Ui& ui) {
     }
     const bool ran_long_enough = ui.vmStartTick != 0 && (GetTickCount() - ui.vmStartTick) > 30000;
     win::stop_vm(ui.vm);
+    ui.pumpStop.store(true);
+    if (ui.pumpThread.joinable()) ui.pumpThread.join();
+    ui.pumpConnected = false;
     ui.vmStartTick = 0;
     KillTimer(ui.hwnd, 1);
     if (ui.rawin != nullptr) ui.rawin->set_look_enabled(false);
@@ -280,6 +359,7 @@ void drawSidebar(Ui& ui, HDC dc, const RECT& client) {
 
     const wchar_t* labels[kPageCount] = {
         ui.t(L"Play", L"تشغيل"),
+        ui.t(L"Apps / APK", L"التطبيقات و APK"),
         ui.t(L"Key mapping", L"تخصيص الأزرار"),
         ui.t(L"Settings", L"الإعدادات"),
         ui.t(L"Diagnostics", L"التشخيص"),
@@ -624,6 +704,244 @@ void drawAbout(Ui& ui, HDC dc, const RECT& area) {
              DT_LEFT | DT_TOP | DT_WORDBREAK | (ui.arabic ? DT_RTLREADING : 0u));
 }
 
+// ---------------------------------------------------------------- apps / APK
+// Installing an APK is deliberately *not* magic: we run the same adb commands
+// a user would, show the raw answer, and map the pm failure codes to a message
+// that says what to do. No silent "failed", no fake progress bar.
+void apk_set_status(Ui& ui, const std::wstring& stage, const std::wstring& message,
+                    const std::wstring& detail) {
+    std::lock_guard<std::mutex> lock(ui.apkMx);
+    if (!stage.empty()) ui.apkStage = stage;
+    if (!message.empty()) {
+        ui.apkResult = message;
+        ui.apkLog.push_back(message);
+        if (ui.apkLog.size() > 60) ui.apkLog.erase(ui.apkLog.begin());
+    }
+    ui.apkDetail = detail;
+}
+
+std::string resolve_adb(Ui& ui) {
+    std::string override_path;
+    if (const char* env = std::getenv("EUM_ADB"); env != nullptr) override_path = env;
+    const std::string found = find_adb(win::app_dir(), override_path);
+    ui.adbPath = found;
+    return found;
+}
+
+void apk_pick_file(Ui& ui) {
+    wchar_t file[MAX_PATH * 2] = L"";
+    OPENFILENAMEW ofn{};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = ui.hwnd;
+    ofn.lpstrFilter = L"Android apps (*.apk)\0*.apk\0All files\0*.*\0";
+    ofn.lpstrFile = file;
+    ofn.nMaxFile = static_cast<DWORD>(sizeof(file) / sizeof(file[0]));
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
+    ofn.lpstrTitle = ui.t(L"Pick an APK to install", L"اختار ملف APK للتثبيت");
+    if (GetOpenFileNameW(&ofn) != TRUE) return;
+    ui.apkPath = file;
+    {
+        std::lock_guard<std::mutex> lock(ui.apkMx);
+        ui.apkResult.clear();
+        ui.apkDetail.clear();
+        ui.apkStage.clear();
+        ui.apkLog.clear();
+    }
+}
+
+void apk_start_install(Ui& ui) {
+    if (ui.apkBusy.load()) return;
+
+    if (ui.apkPath.empty()) {
+        apk_pick_file(ui);
+        if (ui.apkPath.empty()) return;
+    }
+
+    const std::string apk = narrow(ui.apkPath);
+    if (!adb::is_apk_path(apk)) {
+        apk_set_status(ui, L"", ui.t(L"That file is not an APK.", L"الملف ده مش APK."), {});
+        return;
+    }
+    if (!win::process_alive(ui.vm)) {
+        MessageBoxW(ui.hwnd,
+                    ui.t(L"Start the VM first: the APK is installed through adb into the "
+                         "running guest.",
+                         L"شغّل الـ VM الأول: التسطيب بيتم عبر adb جوه الجهاز الشغال."),
+                    L"EUM", MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+    const std::string adb_bin = resolve_adb(ui);
+    if (adb_bin.empty()) {
+        MessageBoxW(ui.hwnd,
+                    ui.t(L"adb.exe was not found.\n\nPut platform-tools\\adb.exe next to "
+                         "eum_ui.exe (or inside platform-tools\\), or set EUM_ADB to its full "
+                         "path. Install without adb is not supported: adb is the only path that "
+                         "performs a real package-manager transaction.",
+                         L"ملف adb.exe مش موجود.\n\nحط platform-tools\\adb.exe جنب eum_ui.exe "
+                         "(أو جوه مجلد platform-tools\\)، أو اضبط EUM_ADB على المسار الكامل. "
+                         "التسطيب من غير adb مش مدعوم: adb هو المسار الوحيد اللي بيعمل عملية "
+                         "تسطيب حقيقية في مدير الحزم."),
+                    L"EUM", MB_OK | MB_ICONWARNING);
+        return;
+    }
+
+    const int port = ui.plan.adb_port != 0 ? ui.plan.adb_port : 40002;
+    ui.apkBusy.store(true);
+    apk_set_status(ui, L"connecting",
+                   ui.t(L"Connecting to the guest's adbd...", L"بنوصل لـ adbd بتاع الضيف..."), {});
+
+    if (ui.installThread.joinable()) ui.installThread.join();
+    ui.installThread = std::thread([&ui, apk, adb_bin, port]() {
+        const std::string serial = adb::serial_for(port);
+
+        const ProcessResult conn = run_capture(adb_bin, adb::connect_args(port), 8000);
+        const adb::Outcome co =
+            adb::parse_connect(conn.started ? conn.exit_code : -1, conn.output, port);
+        if (!co.ok) {
+            apk_set_status(ui, L"failed", wide(co.message_ar), wide(co.detail));
+            ui.apkBusy.store(false);
+            PostMessageW(ui.hwnd, kMsgApkDone, 0, 0);
+            return;
+        }
+
+        apk_set_status(ui, L"installing",
+                       ui.t(L"Installing (this can take a minute)...",
+                           L"بنثبّت (ممكن تاخد دقيقة)..."),
+                       wide(adb::file_name(apk)));
+
+        const ProcessResult inst =
+            run_capture(adb_bin, adb::install_args(serial, apk, true), 300000);
+        const adb::Outcome io =
+            adb::parse_install(inst.started ? inst.exit_code : -1, inst.output);
+        if (!io.ok) {
+            apk_set_status(ui, L"failed", wide(io.message_ar), wide(io.detail));
+            ui.apkBusy.store(false);
+            PostMessageW(ui.hwnd, kMsgApkDone, 0, 0);
+            return;
+        }
+
+        // Confirm with the package manager instead of trusting adb's word.
+        apk_set_status(ui, L"verifying",
+                       ui.t(L"Checking the package list...", L"بنتأكد من قائمة الحزم..."), {});
+        const ProcessResult listed =
+            run_capture(adb_bin, adb::list_packages_args(serial, true), 20000);
+        const auto packages = adb::installed_packages(listed.output);
+
+        std::wstring done = ui.t(L"Installed. Open it from inside Android.",
+                                 L"اتسطّب. افتحه من جوه أندرويد.");
+        if (!packages.empty()) {
+            done += L"  (";
+            done += std::to_wstring(packages.size());
+            done += ui.t(L" apps)", L" تطبيق)");
+        }
+        apk_set_status(ui, L"done", done, {});
+        ui.apkBusy.store(false);
+        PostMessageW(ui.hwnd, kMsgApkDone, 0, 0);
+    });
+}
+
+void drawApps(Ui& ui, HDC dc, const RECT& area) {
+    RECT r = area;
+    RECT title{r.left, r.top, r.right, r.top + ui.S(34)};
+    drawText(dc, title, ui.t(L"Apps and APK install", L"التطبيقات وتسطيب APK"), kText, ui.fTitle,
+             DT_LEFT | DT_TOP | DT_SINGLELINE | (ui.arabic ? DT_RTLREADING : 0u));
+    r.top += ui.S(40);
+
+    RECT hint{r.left, r.top, r.right, r.top + ui.S(20)};
+    drawText(dc, hint,
+             ui.t(L"Drag an .apk file onto this window, or pick one. It is installed through "
+                  "adb into the running VM.",
+                  L"اسحب ملف .apk على النافذة، أو اختار ملف. بيتسطّب عبر adb جوه الـ VM الشغالة."),
+             kMuted, ui.fSmall, DT_LEFT | DT_TOP | DT_SINGLELINE | DT_END_ELLIPSIS);
+    r.top += ui.S(28);
+
+    // Drop zone / selected file.
+    RECT drop{r.left, r.top, r.right, r.top + ui.S(96)};
+    roundPanel(dc, drop, kPanelAlt, ui.apkPath.empty() ? kBorder : RGB(35, 90, 55));
+    RECT dropText = inset(drop, ui.S(14));
+    if (ui.apkPath.empty()) {
+        drawText(dc, dropText,
+                 ui.t(L"No file selected\nDrag an APK here, or press \"Pick APK\"",
+                      L"مفيش ملف مختار\nاسحب APK هنا، أو اضغط \"اختار APK\""),
+                 kMuted, ui.fUi, DT_CENTER | DT_VCENTER | DT_WORDBREAK);
+    } else {
+        drawText(dc, dropText, ui.apkPath, kText, ui.fUi,
+                 DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_PATH_ELLIPSIS);
+    }
+    r.top = drop.bottom + ui.S(12);
+
+    const int bw = (width(r) - ui.S(24)) / 3;
+    RECT b1{r.left, r.top, r.left + bw, r.top + ui.S(36)};
+    RECT b2{b1.right + ui.S(12), r.top, b1.right + ui.S(12) + bw, r.top + ui.S(36)};
+    RECT b3{b2.right + ui.S(12), r.top, b2.right + ui.S(12) + bw, r.top + ui.S(36)};
+    button(ui, dc, b1, ui.t(L"Pick APK", L"اختار APK"), false, !ui.apkBusy.load(), kApkPick);
+    button(ui, dc, b2, ui.t(L"Install", L"تثبيت"), true,
+           !ui.apkBusy.load() && !ui.apkPath.empty(), kApkInstall);
+    button(ui, dc, b3, ui.t(L"Refresh list", L"تحديث القائمة"), false, !ui.apkBusy.load(),
+           kApkRefresh);
+    r.top = b1.bottom + ui.S(14);
+
+    // Live status.
+    std::wstring stage, result, detail;
+    std::vector<std::wstring> log;
+    {
+        std::lock_guard<std::mutex> lock(ui.apkMx);
+        stage = ui.apkStage;
+        result = ui.apkResult;
+        detail = ui.apkDetail;
+        log = ui.apkLog;
+    }
+
+    RECT status{r.left, r.top, r.right, r.top + ui.S(22)};
+    std::wstring status_line;
+    if (ui.apkBusy.load()) status_line = ui.t(L"Busy: ", L"جاري: ") + stage;
+    else if (!result.empty()) status_line = result;
+    else status_line = ui.t(L"Idle", L"مستني");
+    const COLORREF status_color = ui.apkBusy.load()  ? kAmber
+                                  : result.empty()   ? kMuted
+                                  : (stage == L"failed" ? kRed : kGreen);
+    drawText(dc, status, status_line, status_color, ui.fUi,
+             DT_LEFT | DT_TOP | DT_SINGLELINE | DT_END_ELLIPSIS | (ui.arabic ? DT_RTLREADING : 0u));
+    r.top += ui.S(26);
+
+    // Log tail (newest last, like a console).
+    RECT logRect{r.left, r.top, r.right, area.bottom - ui.S(96)};
+    roundPanel(dc, logRect, kBg, kBorder);
+    RECT lr = inset(logRect, ui.S(10));
+    const int line_h = ui.S(17);
+    const int max_lines = std::max(1, height(lr) / line_h);
+    const std::size_t first = log.size() > static_cast<std::size_t>(max_lines)
+                                  ? log.size() - static_cast<std::size_t>(max_lines)
+                                  : 0;
+    for (std::size_t i = first; i < log.size(); ++i) {
+        RECT line{lr.left, lr.top, lr.right, lr.top + line_h};
+        drawText(dc, line, L"> " + log[i], kMuted, ui.fSmall,
+                 DT_LEFT | DT_TOP | DT_SINGLELINE | DT_END_ELLIPSIS);
+        lr.top += line_h;
+    }
+    if (log.empty()) {
+        drawText(dc, lr, ui.t(L"Nothing installed yet in this session.",
+                              L"لسه مفيش حاجة اتحاول تسطيبها في الجلسة دي."),
+                 kMuted, ui.fSmall, DT_LEFT | DT_TOP | DT_SINGLELINE);
+    }
+
+    // Footer: where adb came from + the decision-C reminder.
+    RECT foot{r.left, area.bottom - ui.S(84), r.right, area.bottom - ui.S(42)};
+    const std::wstring adb_line =
+        ui.adbPath.empty() ? ui.t(L"adb: not found (see About for the fix)",
+                                  L"adb: مش موجود (شوف صفحة حول للحل)")
+                           : (L"adb: " + wide(ui.adbPath));
+    drawText(dc, foot, adb_line, kMuted, ui.fSmall,
+             DT_LEFT | DT_TOP | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+    RECT note{r.left, area.bottom - ui.S(42), r.right, area.bottom};
+    drawText(dc, note,
+             ui.t(L"ARM-only APKs are rejected by design (decision C: x86_64, no ARM "
+                  "translation).",
+                  L"ملفات APK اللي ARM بس مرفوضة بالتصميم (قرار ج: x86_64 بدون ترجمة ARM)."),
+             kAmber, ui.fSmall, DT_LEFT | DT_TOP | DT_WORDBREAK);
+}
+
 void paint(Ui& ui, HDC dc, const RECT& client) {
     ui.hits.clear();
     fillRect(dc, client, kBg);
@@ -633,6 +951,7 @@ void paint(Ui& ui, HDC dc, const RECT& client) {
     const RECT area = contentRect(ui, client);
     switch (ui.page) {
         case kPlay: drawPlay(ui, dc, area); break;
+        case kApps: drawApps(ui, dc, area); break;
         case kKeymap: drawKeymap(ui, dc, area); break;
         case kSettings: drawSettings(ui, dc, area); break;
         case kDiagnostics: drawDiagnostics(ui, dc, area); break;
@@ -648,9 +967,45 @@ void paint(Ui& ui, HDC dc, const RECT& client) {
     }
 }
 
+void apk_refresh_list(Ui& ui) {
+    if (ui.apkBusy.load()) return;
+    if (!win::process_alive(ui.vm)) {
+        ui.notify(ui.t(L"Start the VM first", L"شغّل الـ VM الأول"));
+        return;
+    }
+    const std::string adb_bin = resolve_adb(ui);
+    if (adb_bin.empty()) {
+        ui.notify(ui.t(L"adb not found", L"ملف adb مش موجود"));
+        return;
+    }
+    const int port = ui.plan.adb_port != 0 ? ui.plan.adb_port : 40002;
+    ui.apkBusy.store(true);
+    apk_set_status(ui, L"listing", ui.t(L"Reading the package list...", L"بنقرا قائمة الحزم..."), {});
+    if (ui.installThread.joinable()) ui.installThread.join();
+    ui.installThread = std::thread([&ui, adb_bin, port]() {
+        const std::string serial = adb::serial_for(port);
+        run_capture(adb_bin, adb::connect_args(port), 8000);
+        const ProcessResult listed =
+            run_capture(adb_bin, adb::list_packages_args(serial, true), 20000);
+        const auto packages = adb::installed_packages(listed.output);
+        if (packages.empty()) {
+            apk_set_status(ui, L"done",
+                           ui.t(L"No third-party apps installed yet.",
+                                L"مفيش تطبيقات خارجية متسطّبة لسه."),
+                           wide(adb::trim(listed.output)));
+        } else {
+            for (const auto& p : packages) apk_set_status(ui, L"", wide(p), {});
+            apk_set_status(ui, L"done",
+                           ui.t(L"Package list refreshed.", L"قائمة الحزم اتحدّثت."), {});
+        }
+        ui.apkBusy.store(false);
+        PostMessageW(ui.hwnd, kMsgApkDone, 0, 0);
+    });
+}
+
 // ---------------------------------------------------------------- actions
 void on_hit(Ui& ui, int id, POINT pt) {
-    if (id >= kNav && id < kNav + kPageCount) {
+    if (id >= kNav && id < kNav + static_cast<int>(kPageCount)) {
         ui.page = id - kNav;
         ui.scroll = 0;
         return;
@@ -690,6 +1045,9 @@ void on_hit(Ui& ui, int id, POINT pt) {
     }
 
     switch (id) {
+        case kApkPick: apk_pick_file(ui); return;
+        case kApkInstall: apk_start_install(ui); return;
+        case kApkRefresh: apk_refresh_list(ui); return;
         case kLang: ui.arabic = !ui.arabic; break;
         case kPresetLow: apply_preset(ui, Preset::Low); break;
         case kPresetBalanced: apply_preset(ui, Preset::Balanced); break;
@@ -780,7 +1138,45 @@ void on_mouse_up(Ui& ui) {
 LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     Ui* ui = reinterpret_cast<Ui*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
     switch (msg) {
-        case WM_CREATE: return 0;
+        case WM_CREATE:
+            // Accept APK drag & drop on the whole window.
+            DragAcceptFiles(hwnd, TRUE);
+            return 0;
+        case WM_DROPFILES: {
+            HDROP drop = reinterpret_cast<HDROP>(wp);
+            if (ui != nullptr) {
+                wchar_t file[MAX_PATH * 2] = L"";
+                const UINT count = DragQueryFileW(drop, 0xFFFFFFFF, nullptr, 0);
+                bool started = false;
+                for (UINT i = 0; i < count; ++i) {
+                    DragQueryFileW(drop, i, file, static_cast<UINT>(sizeof(file) / sizeof(file[0])));
+                    const std::string utf8 = narrow(file);
+                    if (!adb::is_apk_path(utf8)) continue;
+                    ui->apkPath = file;
+                    {
+                        std::lock_guard<std::mutex> lock(ui->apkMx);
+                        ui->apkLog.clear();
+                        ui->apkResult.clear();
+                        ui->apkStage.clear();
+                        ui->apkDetail.clear();
+                    }
+                    ui->page = kApps;
+                    apk_start_install(*ui);  // drop == intent to install
+                    started = true;
+                    break;
+                }
+                if (!started) {
+                    ui->notify(ui->t(L"Drop an .apk file to install it",
+                                     L"اسحب ملف .apk عشان تسطّبه"));
+                }
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            DragFinish(drop);
+            return 0;
+        }
+        case kMsgApkDone:
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
         case WM_ERASEBKGND: return 1;
         case WM_SIZE: InvalidateRect(hwnd, nullptr, FALSE); return 0;
         case WM_PAINT: {

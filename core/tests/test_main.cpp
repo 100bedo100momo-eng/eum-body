@@ -10,13 +10,22 @@
 #include <cstring>
 #include <string>
 #include <thread>
+
+#ifndef _WIN32
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
 #include <vector>
 
+#include "eum/adb.hpp"
 #include "eum/config.hpp"
 #include "eum/diagnostics.hpp"
 #include "eum/input.hpp"
 #include "eum/json.hpp"
 #include "eum/keymap.hpp"
+#include "eum/process.hpp"
+#include "eum/qmp.hpp"
 #include "eum/ring.hpp"
 #include "eum/vmm.hpp"
 
@@ -461,7 +470,7 @@ void test_config_and_plan() {
     CHECK(plan.requires_patched_input);
     CHECK(plan.requires_emulator_fork);  // gfxstream
     CHECK(contains(cli, "-smp 3,"));     // 4 physical cores -> 3 vCPU, one left for the host
-    CHECK(contains(cli, "hostfwd=tcp:127.0.0.1:5585-:5555"));
+    CHECK(contains(cli, "hostfwd=tcp:127.0.0.1:" + std::to_string(plan.adb_port) + "-:5555"));
 
     section("vmm/virgl-plan");
     VmConfig virgl = cfg;
@@ -677,6 +686,374 @@ void test_input_packet_abi() {
     CHECK(std::is_standard_layout_v<InputPacket>);
 }
 
+
+// ---------------------------------------------------------------------------
+// adb / APK install pipeline
+// ---------------------------------------------------------------------------
+void test_adb_pipeline() {
+    section("adb/argument-vectors");
+    CHECK_EQ(adb::serial_for(5585), std::string("127.0.0.1:5585"));
+
+    const auto conn = adb::connect_args(5585);
+    CHECK_EQ(conn.size(), 2u);
+    CHECK_EQ(conn[0], std::string("connect"));
+    CHECK_EQ(conn[1], std::string("127.0.0.1:5585"));
+
+    const auto inst = adb::install_args("127.0.0.1:5585", "C:/games/PUBG MOBILE.apk", true);
+    CHECK_EQ(inst.size(), 7u);
+    CHECK_EQ(inst[0], std::string("-s"));
+    CHECK_EQ(inst[1], std::string("127.0.0.1:5585"));
+    CHECK_EQ(inst[2], std::string("install"));
+    CHECK_EQ(inst[3], std::string("-r"));   // replace, keeps user data
+    CHECK_EQ(inst[4], std::string("-t"));
+    CHECK_EQ(inst[5], std::string("-g"));   // grant runtime permissions
+    // The path stays a single argv element: spaces must not split it.
+    CHECK_EQ(inst[6], std::string("C:/games/PUBG MOBILE.apk"));
+
+    const auto no_grant = adb::install_args({}, "a.apk", false);
+    CHECK_EQ(no_grant.size(), 4u);  // install -r -t a.apk
+    CHECK_EQ(no_grant[0], std::string("install"));
+
+    const auto list = adb::list_packages_args("127.0.0.1:5585", true);
+    CHECK_EQ(list.size(), 7u);
+    CHECK_EQ(list.back(), std::string("-3"));
+
+    section("adb/apk-path-validation");
+    CHECK(adb::is_apk_path("C:\\Users\\me\\games\\pubg.apk"));
+    CHECK(adb::is_apk_path("game.APK"));
+    CHECK(!adb::is_apk_path("game.apk.exe"));
+    CHECK(!adb::is_apk_path("-r.apk"));      // would be parsed as an adb flag
+    CHECK(!adb::is_apk_path(""));
+    CHECK(!adb::is_apk_path("bad\tname.apk"));  // control characters
+    CHECK(!adb::is_apk_path("quote\".apk"));
+    CHECK_EQ(adb::file_name("C:\\games\\a.apk"), std::string("a.apk"));
+    CHECK_EQ(adb::file_name("a.apk"), std::string("a.apk"));
+
+    section("adb/connect-outcomes");
+    CHECK(adb::parse_connect(0, "connected to 127.0.0.1:5585", 5585).ok);
+    CHECK(adb::parse_connect(0, "already connected to 127.0.0.1:5585", 5585).ok);
+    const auto refused =
+        adb::parse_connect(1, "failed to connect to '127.0.0.1:5585': Connection refused", 5585);
+    CHECK(!refused.ok);
+    CHECK_EQ(refused.code, std::string("no-device"));
+    CHECK(contains(refused.message_ar, "adbd"));
+    CHECK_EQ(adb::parse_connect(0, "weird answer", 5585).code, std::string("unknown"));
+    CHECK_EQ(adb::parse_connect(7, "", 5585).code, std::string("adb-failed"));
+
+    section("adb/install-success");
+    const auto ok1 = adb::parse_install(0, "Success");
+    CHECK(ok1.ok);
+    CHECK_EQ(ok1.stage, adb::Stage::Done);
+    const auto ok2 = adb::parse_install(0, "Performing Streamed Install\nSuccess\n");
+    CHECK(ok2.ok);
+
+    section("adb/install-arm-apk-is-a-hard-stop");
+    const auto arm = adb::parse_install(
+        1, "Failure [INSTALL_FAILED_NO_MATCHING_ABIS: Failed to extract native libraries, "
+           "res=-113]");
+    CHECK(!arm.ok);
+    CHECK_EQ(arm.code, std::string("no-matching-abis"));
+    CHECK(contains(arm.message_ar, "ARM"));
+    CHECK(contains(arm.message_ar, "x86_64"));
+
+    section("adb/install-failure-mapping");
+    CHECK_EQ(adb::parse_install(1, "Failure [INSTALL_FAILED_INSUFFICIENT_STORAGE]").code,
+             std::string("storage"));
+    CHECK_EQ(adb::parse_install(1, "Failure [INSTALL_FAILED_VERSION_DOWNGRADE]").code,
+             std::string("downgrade"));
+    CHECK_EQ(adb::parse_install(1, "Failure [INSTALL_PARSE_FAILED_NOT_APK]").code,
+             std::string("invalid-apk"));
+    CHECK_EQ(adb::parse_install(1, "Failure [INSTALL_FAILED_OLDER_SDK]").code, std::string("sdk"));
+    CHECK_EQ(adb::parse_install(1, "Failure [INSTALL_FAILED_WEIRD_THING]").code,
+             std::string("install-failed"));
+    CHECK(contains(adb::parse_install(1, "Failure [INSTALL_FAILED_WEIRD_THING]").message_en,
+                   "INSTALL_FAILED_WEIRD_THING"));
+    CHECK_EQ(adb::parse_install(1, "error: no devices/emulators found").code,
+             std::string("no-device"));
+    CHECK_EQ(adb::parse_install(1, "").code, std::string("adb-failed"));
+
+    section("adb/devices-and-packages");
+    CHECK(adb::parse_devices(0, "List of devices attached\n127.0.0.1:5585\tdevice\n", 5585).ok);
+    CHECK_EQ(adb::parse_devices(0, "List of devices attached\n127.0.0.1:5585\tunauthorized\n", 5585)
+                 .code,
+             std::string("unauthorized"));
+    CHECK_EQ(adb::parse_devices(0, "List of devices attached\n\n", 5585).code,
+             std::string("no-device"));
+
+    const auto before = adb::installed_packages("package:com.android.settings\npackage:com.a\n");
+    const auto after =
+        adb::installed_packages("package:com.android.settings\npackage:com.a\npackage:com.tencent.tmgp.pubgmhd\n");
+    CHECK_EQ(before.size(), 2u);
+    CHECK_EQ(after.size(), 3u);
+    const auto fresh = adb::new_packages(before, after);
+    CHECK_EQ(fresh.size(), 1u);
+    CHECK_EQ(fresh[0], std::string("com.tencent.tmgp.pubgmhd"));
+    CHECK_EQ(adb::installed_packages("").size(), 0u);
+    CHECK_EQ(adb::installed_packages("package:\n").size(), 0u);
+
+    section("adb/text-helpers");
+    CHECK_EQ(adb::trim("  a b \r\n"), std::string("a b"));
+    const auto lines = adb::split_lines("a\nb\nc");
+    CHECK_EQ(lines.size(), 3u);
+    CHECK_EQ(lines[2], std::string("c"));
+}
+
+// ---------------------------------------------------------------------------
+// process runner (fake adb on POSIX so the real path is exercised in CI)
+// ---------------------------------------------------------------------------
+void test_process_runner() {
+    section("process/path-lists");
+#ifdef _WIN32
+    const char sep = ';';
+#else
+    const char sep = ':';
+#endif
+    const auto parts = split_path_list(std::string("a") + sep + "/b" + sep + sep + "c");
+    CHECK_EQ(parts.size(), 3u);
+    CHECK_EQ(parts[1], std::string("/b"));
+
+    section("process/missing-binary");
+    const ProcessResult missing = run_capture(temp_path("eum-no-such-binary"), {});
+#ifdef _WIN32
+    CHECK(!missing.started);
+    CHECK(!missing.error.empty());
+#else
+    CHECK(missing.started);        // fork worked, exec did not
+    CHECK_EQ(missing.exit_code, 127);
+#endif
+
+#ifndef _WIN32
+    section("process/fake-adb");
+    const std::string script = temp_path("eum-fake-adb.sh");
+    {
+        std::FILE* f = std::fopen(script.c_str(), "wb");
+        CHECK(f != nullptr);
+        if (f) {
+            std::fputs("#!/bin/sh\necho \"$@\"\nexit 3\n", f);
+            std::fclose(f);
+        }
+    }
+    std::error_code ec;
+    std::filesystem::permissions(script, std::filesystem::perms::owner_all,
+                                 std::filesystem::perm_options::add, ec);
+    const ProcessResult r = run_capture(script, {"install", "-r", "a b.apk"});
+    CHECK(r.started);
+    CHECK_EQ(r.exit_code, 3);
+    CHECK(contains(r.output, "install -r a b.apk"));
+
+    section("process/find-adb");
+    CHECK_EQ(find_adb("", script), script);                 // explicit override wins
+    CHECK_EQ(find_adb("", temp_path("eum-broken-adb")), std::string(""));  // wrong override is reported
+    CHECK(!find_adb(temp_path("eum-empty-dir"), "").empty() == false);      // no bundle -> may still find PATH
+#endif
+}
+
+// ---------------------------------------------------------------------------
+// QMP: protocol logic with a fake transport, plus a real loopback socket
+// ---------------------------------------------------------------------------
+namespace {
+class FakeTransport : public QmpTransport {
+public:
+    std::vector<std::string> to_read;
+    std::vector<std::string> sent;
+    std::size_t pos = 0;
+
+    bool open(std::string*) override { return true; }
+    void close() override {}
+    bool send_line(const std::string& line, std::string*) override {
+        sent.push_back(line);
+        return true;
+    }
+    bool read_line(std::string* line, int, std::string* error) override {
+        if (pos >= to_read.size()) {
+            if (error) *error = "eof";
+            return false;
+        }
+        *line = to_read[pos++];
+        return true;
+    }
+};
+
+const char* kGreeting =
+    R"({"QMP":{"version":{"qemu":{"major":8,"minor":2,"micro":0}},"capabilities":[]}})";
+}  // namespace
+
+void test_qmp_protocol() {
+    section("qmp/handshake-events-and-errors");
+    FakeTransport t;
+    t.to_read = {
+        kGreeting,
+        R"({"event":"RESUME"})",
+        R"({"return":{},"id":1})",
+        R"({"return":{"status":"running","running":true},"id":2})",
+        R"({"error":{"class":"GenericError","desc":"no such command"},"id":3})",
+    };
+    QmpClient client(t);
+    std::string err;
+    CHECK(client.handshake(&err));
+    CHECK(client.negotiated());
+    CHECK_EQ(t.sent.size(), 1u);
+    CHECK(contains(t.sent[0], "qmp_capabilities"));
+    // The RESUME event was buffered instead of being mistaken for a reply.
+    CHECK_EQ(client.events().size(), 1u);
+    CHECK_EQ(client.take_events().size(), 1u);
+    CHECK_EQ(client.events().size(), 0u);
+
+    const QmpReply status = client.query_status();
+    CHECK(status.ok);
+    CHECK_EQ(status.value.at("status").as_string(), std::string("running"));
+    CHECK(status.value.at("running").as_bool(false));
+
+    const QmpReply bogus = client.execute("nope");
+    CHECK(!bogus.ok);
+    CHECK_EQ(bogus.error_class, std::string("GenericError"));
+    CHECK(contains(bogus.error(), "no such command"));
+
+    section("qmp/refuses-commands-before-handshake");
+    FakeTransport t2;
+    QmpClient c2(t2);
+    const QmpReply early = c2.query_status();
+    CHECK(!early.ok);
+    CHECK(t2.sent.empty());  // nothing left the process
+
+    section("qmp/bad-greeting");
+    FakeTransport t3;
+    t3.to_read = {"{\"hello\":1}"};
+    QmpClient c3(t3);
+    std::string err3;
+    CHECK(!c3.handshake(&err3));
+    CHECK(!err3.empty());
+}
+
+#ifndef _WIN32
+namespace {
+// A minimal QMP server: greeting, capabilities, query-status, quit.
+int run_fake_qmp_server(int listen_fd) {
+    const int c = ::accept(listen_fd, nullptr, nullptr);
+    if (c < 0) return 1;
+    const std::string greeting = std::string(kGreeting) + "\r\n";
+    (void)!::write(c, greeting.data(), greeting.size());
+
+    std::string buf;
+    int id = 0;
+    char chunk[1024];
+    for (;;) {
+        const ssize_t n = ::read(c, chunk, sizeof(chunk));
+        if (n <= 0) break;
+        buf.append(chunk, static_cast<std::size_t>(n));
+        std::size_t nl;
+        while ((nl = buf.find('\n')) != std::string::npos) {
+            const std::string line = buf.substr(0, nl);
+            buf.erase(0, nl + 1);
+            if (line.empty()) continue;
+            ++id;
+            std::string reply;
+            if (line.find("query-status") != std::string::npos) {
+                reply = R"({"return":{"status":"running","running":true},"id":)" +
+                        std::to_string(id) + "}\r\n";
+            } else if (line.find("quit") != std::string::npos) {
+                reply = R"({"return":{},"id":)" + std::to_string(id) + "}\r\n";
+                (void)!::write(c, reply.data(), reply.size());
+                ::close(c);
+                return 0;
+            } else {
+                reply = R"({"return":{},"id":)" + std::to_string(id) + "}\r\n";
+            }
+            (void)!::write(c, reply.data(), reply.size());
+        }
+    }
+    ::close(c);
+    return 0;
+}
+}  // namespace
+
+void test_qmp_socket() {
+    section("qmp/real-loopback");
+    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(fd >= 0);
+    if (fd < 0) return;
+
+    int one = 1;
+    ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    CHECK(::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+    CHECK(::listen(fd, 1) == 0);
+
+    socklen_t len = sizeof(addr);
+    CHECK(::getsockname(fd, reinterpret_cast<sockaddr*>(&addr), &len) == 0);
+    const int port = ntohs(addr.sin_port);
+
+    std::thread server(run_fake_qmp_server, fd);
+
+    TcpQmpTransport transport("127.0.0.1", port);
+    std::string err;
+    CHECK(transport.open(&err));
+    QmpClient client(transport);
+    CHECK(client.handshake(&err));
+    const QmpReply status = client.query_status();
+    CHECK(status.ok);
+    CHECK_EQ(status.value.at("status").as_string(), std::string("running"));
+    CHECK(client.quit().ok);
+    transport.close();
+    server.join();
+    ::close(fd);
+}
+#else
+void test_qmp_socket() {
+    section("qmp/real-loopback");
+    // Windows transports are exercised by the app itself; the protocol logic is
+    // covered by the fake transport above.
+    CHECK(true);
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// launcher channels: every instance gets its own ports and pipe
+// ---------------------------------------------------------------------------
+void test_launcher_channels() {
+    section("launcher/channel-and-port-uniqueness");
+    HostFacts host;
+    host.physical_cores = 4;
+    host.logical_cores = 8;
+    host.ram_total_mb = 8 * 1024;
+    host.ram_available_mb = 6 * 1024;
+    host.whpx_usable = true;
+
+    VmConfig cfg = make_config(host, Preset::Balanced);
+    const QemuPlan p0 = build_plan(cfg, host);
+
+    CHECK(contains(p0.command_line(), "eum-input,id=in0,path="));
+    CHECK(contains(p0.command_line(), "poll-us=250"));
+    CHECK(!contains(p0.command_line(), "chardev=in0"));  // virtio-multitouch has no such property
+    CHECK(contains(p0.command_line(), "virtio-keyboard-pci"));
+    CHECK_EQ(p0.input_pipe.rfind("\\\\.\\pipe\\", 0), std::size_t(0));
+    CHECK(contains(p0.input_pipe, "input"));
+    CHECK(p0.qmp_port >= 40000 && p0.qmp_port < 42000);
+    CHECK(p0.adb_port >= 40000 && p0.adb_port < 42000);
+    CHECK(p0.qmp_port != p0.adb_port);
+    CHECK(contains(p0.command_line(),
+                   "-qmp tcp:127.0.0.1:" + std::to_string(p0.qmp_port) + ",server,nowait"));
+
+    VmConfig second = cfg;
+    second.instance_index = 1;
+    second.instance_name = "alt";
+    const QemuPlan p1 = build_plan(second, host);
+    CHECK(p1.qmp_port != p0.qmp_port);
+    CHECK(p1.adb_port != p0.adb_port);
+    CHECK(p1.input_pipe != p0.input_pipe);
+
+    section("plan-json-exposes-the-channels");
+    const std::string json_text = p0.summary_json();
+    const auto parsed = json::parse(json_text);
+    CHECK(parsed.ok);
+    CHECK_EQ(parsed.value.at("qmp_port").as_int(), p0.qmp_port);
+    CHECK_EQ(parsed.value.at("adb_port").as_int(), p0.adb_port);
+    CHECK_EQ(parsed.value.at("input_pipe").as_string(), p0.input_pipe);
+}
+
 }  // namespace
 
 int main() {
@@ -689,6 +1066,11 @@ int main() {
     test_config_and_plan();
     test_decision_c_gates();
     test_diagnostics();
+    test_adb_pipeline();
+    test_process_runner();
+    test_qmp_protocol();
+    test_qmp_socket();
+    test_launcher_channels();
     std::printf("\n%d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
 }

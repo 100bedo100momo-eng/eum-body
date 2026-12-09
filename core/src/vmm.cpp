@@ -162,20 +162,33 @@ QemuPlan build_plan(const VmConfig& c, const HostFacts& h) {
                                   "خلفية WASAPI (مضافة لـ QEMU): بافر 10 مللي، والساعة متزامنة مع الصوت."));
     }
 
-    // ---- Input: shared-memory ring -> virtio-multitouch (no adb) ----------
+    // ---- Input: eum-input chardev -> virtio-input (no adb, no QMP) --------
+    //
+    // The chardev (qemu-patch/0001) owns the pipe and injects multitouch/key
+    // events straight into QEMU's input core. It is *not* attached to the
+    // device: virtio-multitouch-pci has no chardev property, and adding one
+    // would mean patching hw/input for no benefit. The host is the pipe
+    // *client*, so nothing is sent until the UI connects.
     plan.requires_patched_input = true;
+    plan.input_pipe = pipe_name(c, "input");
     add(plan, "-chardev");
-    add(plan, "pipe,id=in0,path=" + pipe_name(c, "input"));
+    add(plan, "eum-input,id=in0,path=" + plan.input_pipe + ",poll-us=250");
     add(plan, "-device");
-    add(plan, "virtio-multitouch-pci,chardev=in0");
+    add(plan, "virtio-multitouch-pci");
+    add(plan, "-device");
+    add(plan, "virtio-keyboard-pci");
     plan.notes.push_back(note(
         "input.virtio",
-        "Touch injected through virtio-input from shared memory; adb is never in the path.",
-        "اللمس بيتحقن عبر virtio-input من ذاكرة مشتركة؛ مفيش ADB في المسار."));
+        "Touch and keys injected through the eum-input chardev (24 byte packets, "
+        "no adb and no QMP in the path).",
+        "اللمس والمفاتيح بيتحقنوا عبر chardev اسمه eum-input (حزم 24 بايت، "
+        "مفيش ADB ولا QMP في المسار)."));
 
-    // ---- Networking: user-mode NAT, adb forward only for diagnostics ------
+    // ---- Networking: user-mode NAT; hostfwd is how APK installs reach adbd -
+    plan.adb_port = 40000 + (std::max(0, c.instance_index) % 500) * 4 + 2;
     add(plan, "-netdev");
-    add(plan, "user,id=net0,hostfwd=tcp:127.0.0.1:5585-:5555");
+    add(plan, std::string("user,id=net0,hostfwd=tcp:127.0.0.1:") +
+                  std::to_string(plan.adb_port) + "-:5555");
     add(plan, "-device");
     add(plan, "virtio-net-pci,netdev=net0,mq=on,vectors=8");
 
@@ -211,8 +224,12 @@ QemuPlan build_plan(const VmConfig& c, const HostFacts& h) {
             Severity::Warning));
     }
 
+    // Control channel: TCP on loopback. `pipe:` is not a QMP transport in
+    // QEMU 8.2 (only tcp:/unix:/stdio/vc/chardev=), and a tcp socket with
+    // nowait is the one form that never blocks QEMU's startup waiting for us.
+    plan.qmp_port = 40000 + (std::max(0, c.instance_index) % 500) * 4;
     add(plan, "-qmp");
-    add(plan, "pipe:" + pipe_name(c, "qmp"));
+    add(plan, std::string("tcp:127.0.0.1:") + std::to_string(plan.qmp_port) + ",server,nowait");
 
     if (c.high_priority) {
         plan.notes.push_back(note(
@@ -237,6 +254,9 @@ std::string QemuPlan::summary_json() const {
     root["requires_emulator_fork"] = json::Value(requires_emulator_fork);
     root["requires_patched_audio"] = json::Value(requires_patched_audio);
     root["requires_patched_input"] = json::Value(requires_patched_input);
+    root["qmp_port"] = json::Value(qmp_port);
+    root["adb_port"] = json::Value(adb_port);
+    root["input_pipe"] = json::Value(input_pipe);
     json::Value arr = json::Value::array();
     for (const auto& a : args) arr.push(json::Value(a));
     root["args"] = arr;

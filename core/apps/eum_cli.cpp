@@ -9,19 +9,23 @@
 #include <thread>
 #include <vector>
 
+#include "eum/adb.hpp"
 #include "eum/config.hpp"
 #include "eum/diagnostics.hpp"
 #include "eum/input.hpp"
 #include "eum/json.hpp"
 #include "eum/keymap.hpp"
+#include "eum/process.hpp"
 #include "eum/ring.hpp"
 #include "eum/vmm.hpp"
+
+#include <cstdlib>
 
 namespace {
 
 using namespace eum;
 
-constexpr const char* kVersion = "0.1.0-prototype";
+constexpr const char* kVersion = "0.3.0";
 
 int usage() {
     std::puts(
@@ -38,6 +42,9 @@ int usage() {
         "  bench  [--events N]              measure input-pipeline cost per event\n"
         "  abi    <abilist> [bridge]        check a guest image ABI list (decision C gate)\n"
         "  lat    [--ar]                    print the latency budget model\n"
+        "  apk    install <file.apk> [--port N] [--adb PATH] [--dry-run] [--json]\n"
+        "                                   push an APK into the running VM over adb\n"
+        "  apk    list [--port N] [--adb PATH]   list installed 3rd-party packages\n"
         "  version\n");
     return 0;
 }
@@ -311,6 +318,170 @@ int cmd_lat(int argc, char** argv) {
     return 0;
 }
 
+
+// ---------------------------------------------------------------------------
+// apk: install an APK into the running guest.
+// Exit codes: 0 ok, 2 usage, 3 adb missing, 4 device/connection, 5 install.
+// ---------------------------------------------------------------------------
+int cmd_apk(int argc, char** argv) {
+    const char* sub = argc >= 3 ? argv[2] : nullptr;
+    if (sub == nullptr) {
+        std::puts("usage:\n"
+                  "  eum apk install <file.apk> [--port N] [--serial S] [--adb PATH] [--no-grant]\n"
+                  "                             [--dry-run] [--json]\n"
+                  "  eum apk list [--port N] [--serial S] [--adb PATH]\n"
+                  "  eum apk connect [--port N] [--adb PATH]");
+        return 2;
+    }
+
+    std::string apk;
+    std::string adb_override;
+    std::string serial;
+    int port = 40002;  // instance 0 default: 40000 + 0*4 + 2
+    bool grant = true;
+    bool dry_run = false;
+    bool as_json = false;
+
+    for (int i = 3; i < argc; ++i) {
+        const std::string a = argv[i];
+        if (a == "--port" && i + 1 < argc) port = std::atoi(argv[++i]);
+        else if (a == "--serial" && i + 1 < argc) serial = argv[++i];
+        else if (a == "--adb" && i + 1 < argc) adb_override = argv[++i];
+        else if (a == "--no-grant") grant = false;
+        else if (a == "--dry-run") dry_run = true;
+        else if (a == "--json") as_json = true;
+        else if (!a.empty() && a[0] == '-') {
+            std::printf("[error] unknown option %s\n", a.c_str());
+            return 2;
+        } else {
+            apk = a;
+        }
+    }
+
+    const std::string target = serial.empty() ? adb::serial_for(port) : serial;
+
+    if (const char* env = std::getenv("EUM_ADB"); env != nullptr && adb_override.empty()) {
+        adb_override = env;
+    }
+    const std::string adb_bin = find_adb(exe_dir(), adb_override);
+
+    auto require_adb = [&]() {
+        if (!adb_bin.empty()) return true;
+        std::printf(
+            "[error] adb not found.\n"
+            "        looked for: %s\n"
+            "        fix: put platform-tools\\adb.exe next to eum.exe, or set EUM_ADB=<path>\n",
+            adb_override.empty() ? "platform-tools\\adb.exe, then PATH" : adb_override.c_str());
+        return false;
+    };
+
+    const std::string sub_s = sub;
+    if (sub_s == "install") {
+        if (apk.empty()) {
+            std::puts("[error] apk install needs a file: eum apk install game.apk");
+            return 2;
+        }
+        if (!adb::is_apk_path(apk)) {
+            std::printf("[error] %s does not look like an APK (.apk expected)\n", apk.c_str());
+            return 2;
+        }
+        if (!require_adb()) return 3;
+
+        if (dry_run) {
+            const auto c = adb::connect_args(port);
+            const auto i2 = adb::install_args(target, apk, grant);
+            std::printf("adb = %s\n", adb_bin.c_str());
+            std::printf("%s", adb_bin.c_str());
+            for (const auto& a : c) std::printf(" %s", a.c_str());
+            std::printf("\n%s", adb_bin.c_str());
+            for (const auto& a : i2) std::printf(" %s", a.c_str());
+            std::printf("\n");
+            return 0;
+        }
+
+        std::puts("[1/3] connecting");
+        const ProcessResult conn = run_capture(adb_bin, adb::connect_args(port), 8000);
+        if (!conn.started) {
+            std::printf("[error] could not run adb: %s\n", conn.error.c_str());
+            return 3;
+        }
+        const adb::Outcome co = adb::parse_connect(conn.exit_code, conn.output, port);
+        if (!co.ok) {
+            std::printf("[error] %s\n        (%s)\n", co.message_en.c_str(), co.detail.c_str());
+            return 4;
+        }
+
+        std::puts("[2/3] installing");
+        const ProcessResult inst = run_capture(adb_bin, adb::install_args(target, apk, grant), 180000);
+        if (!inst.started) {
+            std::printf("[error] could not run adb: %s\n", inst.error.c_str());
+            return 3;
+        }
+        const adb::Outcome io = adb::parse_install(inst.exit_code, inst.output);
+        if (!io.ok) {
+            std::printf("[error] %s\n        %s\n        code=%s\n", io.message_en.c_str(),
+                        io.detail.c_str(), io.code.c_str());
+            return 5;
+        }
+
+        std::puts("[3/3] installed");
+        if (as_json) {
+            json::Value root = json::Value::object();
+            root["ok"] = json::Value(true);
+            root["apk"] = json::Value(apk);
+            root["serial"] = json::Value(target);
+            root["adb"] = json::Value(adb_bin);
+            root["detail"] = json::Value(io.detail);
+            std::printf("%s\n", json::dump(root, true).c_str());
+        } else {
+            std::printf("ok: %s -> %s\n", adb::file_name(apk).c_str(), target.c_str());
+            std::printf("(start the app inside Android; EUM does not launch it for you)\n");
+        }
+        return 0;
+    }
+
+    if (sub_s == "list") {
+        if (!require_adb()) return 3;
+        if (dry_run) {
+            std::printf("%s", adb_bin.c_str());
+            for (const auto& a : adb::list_packages_args(target, true)) std::printf(" %s", a.c_str());
+            std::printf("\n");
+            return 0;
+        }
+        const ProcessResult conn = run_capture(adb_bin, adb::connect_args(port), 8000);
+        if (!conn.started) {
+            std::printf("[error] could not run adb: %s\n", conn.error.c_str());
+            return 3;
+        }
+        const ProcessResult listed = run_capture(adb_bin, adb::list_packages_args(target, true), 20000);
+        if (!listed.started) {
+            std::printf("[error] could not run adb: %s\n", listed.error.c_str());
+            return 3;
+        }
+        const auto packages = adb::installed_packages(listed.output);
+        if (packages.empty()) {
+            std::printf("[warn] no third-party packages (%s)\n", adb::trim(listed.output).c_str());
+        }
+        for (const auto& p : packages) std::printf("%s\n", p.c_str());
+        return packages.empty() ? 4 : 0;
+    }
+
+    if (sub_s == "connect") {
+        if (!require_adb()) return 3;
+        const ProcessResult conn = run_capture(adb_bin, adb::connect_args(port), 8000);
+        if (!conn.started) {
+            std::printf("[error] could not run adb: %s\n", conn.error.c_str());
+            return 3;
+        }
+        const adb::Outcome co = adb::parse_connect(conn.exit_code, conn.output, port);
+        std::printf("%s\n", co.ok ? "connected" : co.message_en.c_str());
+        return co.ok ? 0 : 4;
+    }
+
+    std::printf("[error] unknown apk subcommand: %s\n", sub_s.c_str());
+    return 2;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -322,6 +493,7 @@ int main(int argc, char** argv) {
     if (cmd == "bench") return cmd_bench(argc, argv);
     if (cmd == "abi") return cmd_abi(argc, argv);
     if (cmd == "lat") return cmd_lat(argc, argv);
+    if (cmd == "apk") return cmd_apk(argc, argv);
     if (cmd == "version") {
         std::printf("eum %s\n", kVersion);
         return 0;

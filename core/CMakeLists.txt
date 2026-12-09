@@ -22,6 +22,9 @@ add_library(eum_core STATIC
   src/config.cpp
   src/vmm.cpp
   src/diagnostics.cpp
+  src/adb.cpp
+  src/process.cpp
+  src/qmp.cpp
   src/platform/probe.cpp
 )
 target_include_directories(eum_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -32,11 +35,21 @@ if(WIN32)
     src/platform/windows/input_win.cpp
     src/platform/windows/audio_win.cpp
     src/platform/windows/launcher_win.cpp
+    src/platform/windows/process_win.cpp
+    src/platform/windows/inputpipe_win.cpp
+    src/platform/windows/qmp_tcp_win.cpp
   )
   target_link_libraries(eum_core PUBLIC powrprof ole32 uuid avrt shlwapi version psapi user32 gdi32
-                                        shell32 advapi32)
+                                        shell32 advapi32 ws2_32 comdlg32)
   target_compile_definitions(eum_core PUBLIC UNICODE _UNICODE)
   target_sources(eum_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include/eum/win.hpp)
+else()
+  # The product is Windows-only, but the adb/QMP logic must stay testable on
+  # Linux so CI can exercise it against a fake adb and a fake QMP server.
+  target_sources(eum_core PRIVATE
+    src/platform/posix/process_posix.cpp
+    src/platform/posix/qmp_tcp_posix.cpp
+  )
 endif()
 
 add_executable(eum apps/eum_cli.cpp)
