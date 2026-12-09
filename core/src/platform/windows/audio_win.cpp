@@ -70,9 +70,10 @@ public:
         format_ = fmt;
 
         const REFERENCE_TIME dur = static_cast<REFERENCE_TIME>(cfg_.period_ms) * 10'000;
-        (void)dur;
-        DWORD flags = AUDCLNT_STREAMFLAGS_EVENTCALLBACK;
-        if (cfg_.exclusive) flags |= AUDCLNT_STREAMFLAGS_EXCLUSIVEMODE;
+        const DWORD flags = AUDCLNT_STREAMFLAGS_EVENTCALLBACK;
+        // Exclusive mode is selected through the share mode, not a stream flag.
+        const AUDCLNT_SHAREMODE share_mode =
+            cfg_.exclusive ? AUDCLNT_SHAREMODE_EXCLUSIVE : AUDCLNT_SHAREMODE_SHARED;
 
         // IAudioClient3 gives a real low-latency shared stream on Win10 1703+;
         // fall back to the classic path when the driver refuses the period.
@@ -92,8 +93,7 @@ public:
             }
         }
         if (!low_latency_) {
-            if (FAILED(client_->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, dur, dur, &format_,
-                                           nullptr))) {
+            if (FAILED(client_->Initialize(share_mode, flags, dur, dur, &format_, nullptr))) {
                 return false;
             }
         }
@@ -131,12 +131,15 @@ private:
             if (WaitForSingleObject(event_, 50) != WAIT_OBJECT_0) continue;
 
             BYTE* data = nullptr;
-            UINT32 frames = 0;
-            DWORD flags = 0;
-            if (FAILED(render_->GetBuffer(&data, &frames, &flags, nullptr, nullptr, nullptr))) continue;
+            const UINT32 frames = buffer_frames_ > 0 ? buffer_frames_
+                                                     : static_cast<UINT32>(cfg_.sample_rate / 100);
+            if (FAILED(render_->GetBuffer(frames, &data)) || data == nullptr) {
+                ++underruns_;
+                continue;
+            }
 
             const std::size_t samples =
-                static_cast<std::size_t>(frames) * cfg_.channels;
+                static_cast<std::size_t>(frames) * static_cast<std::size_t>(cfg_.channels);
             auto* out = reinterpret_cast<std::int16_t*>(data);
             for (std::size_t i = 0; i < samples; ++i) {
                 std::int16_t s = 0;
