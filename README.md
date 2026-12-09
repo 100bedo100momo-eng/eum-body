@@ -51,12 +51,25 @@
 
 | المكوّن | الحالة | المطلوب |
 |---|---|---|
-| `qemu-system-x86_64.exe` + gfxstream | مش مضمّن في الـ artifacts (حجمه ~120MB) | بناء الـ fork (`qemu-patch/`) ووضعه في `qemu\` جنب الـ exe |
+| `qemu-system-x86_64.exe` (fork) | الباتشات **جاهزة ومتحققة** (`qemu-patch/0001`, `0002`) بس **الترجمة لسه** | `scripts/build-qemu-fork.sh` على ويندوز+MSYS2 → المخرجات في `qemu\` جنب الـ exe (`docs/11`) |
+| gfxstream | بره نطاق upstream 8.2.0 | فرع Android Emulator fork لاحقًا (`docs/08`) |
 | صورة Android x86_64 | مش مضمّنة | `android/fetch_aosp.sh` على آلة لينكس، أو استيراد صورة x86_64 موجودة |
 | توقيع رقمي | الكود جاهز | شهادة EV / Azure Trusted Signing |
 | قياس glass-to-photon | الأداة مش موجودة هنا | LDAT أو كاميرا 240fps |
 
 الواجهة **بتقول ده بنفسها**: لو `qemu\` مش موجود، بتشرح المشكلة بدل ما تفشل بصمت. التشخيص والإعدادات والمحرر شغالين بالكامل بدون QEMU.
+
+### حالة الباتشات (تفصيل)
+
+```bash
+./scripts/verify-qemu-patches.sh        # بينزّل v8.2.0 ويطبّق الباتشات ويتحقق من الـ qapi → PASS
+```
+
+* `0001` = chardev `eum-input`: حزم 24 بايت على named pipe → inject مباشر،
+  بدون JSON ولا socket. البروتوكول في `docs/12-qemu-input-protocol.md`، ومثبت
+  باختبار ABI في `core/tests/test_main.cpp`.
+* `0002` = `audiodev wasapi`: shared/exclusive، نسخة واحدة للـ buffer، + capture.
+* اختبار يدوي بدون الـ UI: `python scripts/eum-input-send.py --tap 0.5 0.5`.
 
 ---
 
