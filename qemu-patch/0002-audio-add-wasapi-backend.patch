@@ -1,0 +1,810 @@
+diff --git a/audio/meson.build b/audio/meson.build
+index c8f6586..8944d33 100644
+--- a/audio/meson.build
++++ b/audio/meson.build
+@@ -9,6 +9,7 @@ system_ss.add(files(
+ 
+ system_ss.add(when: coreaudio, if_true: files('coreaudio.m'))
+ system_ss.add(when: dsound, if_true: files('dsoundaudio.c', 'audio_win_int.c'))
++system_ss.add(when: wasapi, if_true: files('wasapiaudio.c'))
+ 
+ audio_modules = {}
+ foreach m : [
+diff --git a/audio/wasapiaudio.c b/audio/wasapiaudio.c
+new file mode 100644
+index 0000000..eb5bda2
+--- /dev/null
++++ b/audio/wasapiaudio.c
+@@ -0,0 +1,675 @@
++/*
++ * QEMU WASAPI audio driver
++ *
++ * WASAPI (Windows Audio Session API) is the native Windows audio stack since
++ * Vista.  QEMU 8.2 only ships a DirectSound backend for Windows, and
++ * DirectSound is emulated on top of WASAPI by the OS with an extra buffering
++ * layer plus a 10 ms+ mixing latency; that is both slower and more CPU hungry
++ * than talking to WASAPI directly, which matters for the EUM emulator where
++ * the whole audio budget is a few milliseconds per frame.
++ *
++ * This backend:
++ *   - selects the default endpoint through IMMDeviceEnumerator,
++ *   - runs in shared mode with an event driven stream by default
++ *     (exclusive mode is available through
++ *      -audiodev wasapi,id=snd,exclusive=on for low latency setups),
++ *   - exposes get_buffer_out/put_buffer_out so the generic audio core path
++ *     (audio_generic_write) writes straight into the WASAPI buffer with one
++ *     copy, no intermediate ring buffer and no polling,
++ *   - captures microphone audio through IAudioCaptureClient.
++ *
++ * Copyright (c) 2026 EUM contributors
++ *
++ * Permission is hereby granted, free of charge, to any person obtaining a copy
++ * of this software and associated documentation files (the "Software"), to deal
++ * in the Software without restriction, including without limitation the rights
++ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++ * copies of the Software, and to permit persons to whom the Software is
++ * furnished to do so, subject to the following conditions:
++ *
++ * The above copyright notice and this permission notice shall be included in
++ * all copies or substantial portions of the Software.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL
++ * THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
++ * THE SOFTWARE.
++ */
++
++#include "qemu/osdep.h"
++#include "audio.h"
++
++#define AUDIO_CAP "wasapi"
++#include "audio_int.h"
++
++#include "qemu/module.h"
++#include "qemu/error-report.h"
++
++#ifndef COBJMACROS
++#define COBJMACROS
++#endif
++#include <windows.h>
++#include <initguid.h>
++#include <mmdeviceapi.h>
++#include <audioclient.h>
++
++#include "audio_win_int.h"
++
++#define WASAPI_DEFAULT_BUFFER_MS 20
++#define WASAPI_MIN_BUFFER_MS 3
++#define WASAPI_MAX_BUFFER_MS 500
++/* 100 ns units per millisecond, as expected by IAudioClient::Initialize */
++#define HNS_PER_MS 10000
++
++typedef struct WasapiState {
++    Audiodev *dev;
++    IMMDeviceEnumerator *enumr;
++    bool exclusive;
++    int buffer_ms;
++} WasapiState;
++
++typedef struct WasapiVoiceOut {
++    HWVoiceOut hw;
++    WasapiState *s;
++    IMMDevice *device;
++    IAudioClient *client;
++    IAudioRenderClient *render;
++    HANDLE event;
++    WAVEFORMATEX *fmt;
++    UINT32 buffer_frames;
++    size_t frame_bytes;
++    bool exclusive;
++    bool started;
++    uint64_t frames_total;
++    uint64_t underruns;
++} WasapiVoiceOut;
++
++typedef struct WasapiVoiceIn {
++    HWVoiceIn hw;
++    WasapiState *s;
++    IMMDevice *device;
++    IAudioClient *client;
++    IAudioCaptureClient *capture;
++    HANDLE event;
++    WAVEFORMATEX *fmt;
++    UINT32 buffer_frames;
++    size_t frame_bytes;
++    bool started;
++} WasapiVoiceIn;
++
++static void G_GNUC_PRINTF(2, 3) wasapi_logerr(HRESULT hr, const char *fmt, ...)
++{
++    va_list ap;
++
++    va_start(ap, fmt);
++    AUD_vlog(AUDIO_CAP, fmt, ap);
++    va_end(ap);
++
++    AUD_log(AUDIO_CAP, "Reason: HRESULT 0x%08lx\n", (unsigned long)hr);
++}
++
++/*
++ * WAVEFORMATEXTENSIBLE is what the shared mode mixer hands out for anything
++ * above stereo/16 bit.  audio_win_int.c only understands plain WAVEFORMATEX,
++ * so unwrap the sub format before converting.
++ */
++static int wasapi_fmt_to_settings(const WAVEFORMATEX *wfx,
++                                  struct audsettings *as)
++{
++    WAVEFORMATEX plain;
++
++    if (wfx->wFormatTag != WAVE_FORMAT_EXTENSIBLE) {
++        plain = *wfx;
++    } else {
++        const WAVEFORMATEXTENSIBLE *ext = (const WAVEFORMATEXTENSIBLE *)wfx;
++
++        plain = *(const WAVEFORMATEX *)wfx;
++        plain.wFormatTag = (ext->SubFormat.Data1 == 3 /* IEEE_FLOAT */)
++                           ? WAVE_FORMAT_IEEE_FLOAT : WAVE_FORMAT_PCM;
++        plain.cbSize = 0;
++    }
++
++    if (waveformat_to_audio_settings(&plain, as)) {
++        return -1;
++    }
++    as->endianness = 0;
++    return 0;
++}
++
++static IMMDevice *wasapi_get_device(WasapiState *s, bool capture, Error **errp)
++{
++    IMMDevice *device = NULL;
++    HRESULT hr;
++
++    hr = IMMDeviceEnumerator_GetDefaultAudioEndpoint(
++        s->enumr, capture ? eCapture : eRender, eConsole, &device);
++    if (FAILED(hr)) {
++        error_setg(errp, "wasapi: no default %s endpoint (HRESULT 0x%08lx)",
++                   capture ? "capture" : "render", (unsigned long)hr);
++        return NULL;
++    }
++    return device;
++}
++
++/* ------------------------------------------------------------------ */
++/* playback                                                            */
++/* ------------------------------------------------------------------ */
++
++static void wasapi_fini_out(HWVoiceOut *hw)
++{
++    WasapiVoiceOut *wv = (WasapiVoiceOut *)hw;
++
++    if (wv->client && wv->started) {
++        IAudioClient_Stop(wv->client);
++        wv->started = false;
++    }
++    if (wv->render) {
++        IAudioRenderClient_Release(wv->render);
++        wv->render = NULL;
++    }
++    if (wv->client) {
++        IAudioClient_Release(wv->client);
++        wv->client = NULL;
++    }
++    if (wv->event) {
++        CloseHandle(wv->event);
++        wv->event = NULL;
++    }
++    if (wv->fmt) {
++        CoTaskMemFree(wv->fmt);
++        wv->fmt = NULL;
++    }
++    if (wv->device) {
++        IMMDevice_Release(wv->device);
++        wv->device = NULL;
++    }
++}
++
++static int wasapi_init_out(HWVoiceOut *hw, struct audsettings *as,
++                           void *drv_opaque)
++{
++    WasapiState *s = drv_opaque;
++    WasapiVoiceOut *wv = (WasapiVoiceOut *)hw;
++    struct audsettings obt_as;
++    AUDCLNT_SHAREMODE mode;
++    DWORD flags = AUDCLNT_STREAMFLAGS_EVENTCALLBACK;
++    REFERENCE_TIME duration = (REFERENCE_TIME)s->buffer_ms * HNS_PER_MS;
++    REFERENCE_TIME periodicity = 0;
++    HRESULT hr;
++
++    wv->s = s;
++    wv->exclusive = s->exclusive;
++    wv->device = wasapi_get_device(s, false, &error_abort);
++    if (!wv->device) {
++        return -1;
++    }
++
++    hr = IMMDevice_Activate(wv->device, &IID_IAudioClient, CLSCTX_ALL, NULL,
++                            (void **)&wv->client);
++    if (FAILED(hr)) {
++        wasapi_logerr(hr, "Could not activate render IAudioClient\n");
++        goto fail;
++    }
++
++    mode = wv->exclusive ? AUDCLNT_SHAREMODE_EXCLUSIVE
++                         : AUDCLNT_SHAREMODE_SHARED;
++
++    if (wv->exclusive) {
++        WAVEFORMATEX wfx;
++
++        if (waveformat_from_audio_settings(&wfx, as)) {
++            goto fail;
++        }
++        wv->fmt = CoTaskMemAlloc(sizeof(wfx));
++        if (!wv->fmt) {
++            goto fail;
++        }
++        memcpy(wv->fmt, &wfx, sizeof(wfx));
++
++        if (IAudioClient_IsFormatSupported(wv->client, mode, wv->fmt,
++                                           NULL) != S_OK) {
++            AUD_log(AUDIO_CAP, "Exclusive mode refused the requested format, "
++                    "falling back to shared mode\n");
++            CoTaskMemFree(wv->fmt);
++            wv->fmt = NULL;
++            wv->exclusive = false;
++            mode = AUDCLNT_SHAREMODE_SHARED;
++        }
++    }
++
++    if (!wv->exclusive) {
++        hr = IAudioClient_GetMixFormat(wv->client, &wv->fmt);
++        if (FAILED(hr)) {
++            wasapi_logerr(hr, "Could not get the shared mode mix format\n");
++            goto fail;
++        }
++    } else {
++        /* exclusive mode cannot share the period with the mixer */
++        periodicity = duration;
++    }
++
++    hr = IAudioClient_Initialize(wv->client, mode, flags, duration,
++                                 periodicity, wv->fmt, NULL);
++    if (FAILED(hr)) {
++        wasapi_logerr(hr, "Could not initialize the render client\n");
++        goto fail;
++    }
++
++    wv->event = CreateEvent(NULL, FALSE, FALSE, NULL);
++    if (!wv->event) {
++        AUD_log(AUDIO_CAP, "Could not create the render event\n");
++        goto fail;
++    }
++    hr = IAudioClient_SetEventHandle(wv->client, wv->event);
++    if (FAILED(hr)) {
++        wasapi_logerr(hr, "Could not set the render event handle\n");
++        goto fail;
++    }
++
++    hr = IAudioClient_GetBufferSize(wv->client, &wv->buffer_frames);
++    if (FAILED(hr)) {
++        wasapi_logerr(hr, "Could not get the render buffer size\n");
++        goto fail;
++    }
++
++    hr = IAudioClient_GetService(wv->client, &IID_IAudioRenderClient,
++                                 (void **)&wv->render);
++    if (FAILED(hr)) {
++        wasapi_logerr(hr, "Could not get IAudioRenderClient\n");
++        goto fail;
++    }
++
++    if (wv->exclusive) {
++        obt_as = *as;
++        obt_as.endianness = 0;
++    } else if (wasapi_fmt_to_settings(wv->fmt, &obt_as)) {
++        AUD_log(AUDIO_CAP, "Unsupported shared mode format\n");
++        goto fail;
++    }
++
++    audio_pcm_init_info(&hw->info, &obt_as);
++    wv->frame_bytes = hw->info.bytes_per_frame;
++    hw->samples = wv->buffer_frames;
++
++    AUD_log(AUDIO_CAP,
++            "render: %u Hz, %u ch, %u bits, %u frames (%.1f ms), %s mode\n",
++            (unsigned)obt_as.freq, (unsigned)obt_as.nchannels,
++            (unsigned)(wv->frame_bytes * 8 / MAX(1, obt_as.nchannels)),
++            (unsigned)wv->buffer_frames,
++            (double)wv->buffer_frames * 1000.0 / MAX(1, (int)obt_as.freq),
++            wv->exclusive ? "exclusive" : "shared");
++    return 0;
++
++fail:
++    wasapi_fini_out(hw);
++    return -1;
++}
++
++static size_t wasapi_buffer_get_free(HWVoiceOut *hw)
++{
++    WasapiVoiceOut *wv = (WasapiVoiceOut *)hw;
++    UINT32 padding = 0;
++
++    if (!wv->client || !wv->render) {
++        return 0;
++    }
++    if (FAILED(IAudioClient_GetCurrentPadding(wv->client, &padding))) {
++        return 0;
++    }
++    if (padding >= wv->buffer_frames) {
++        return 0;
++    }
++    return (size_t)(wv->buffer_frames - padding) * wv->frame_bytes;
++}
++
++static void *wasapi_get_buffer_out(HWVoiceOut *hw, size_t *size)
++{
++    WasapiVoiceOut *wv = (WasapiVoiceOut *)hw;
++    UINT32 padding = 0;
++    UINT32 frames;
++    BYTE *data = NULL;
++    size_t free_bytes;
++    HRESULT hr;
++
++    if (!wv->client || !wv->render || !wv->frame_bytes) {
++        *size = 0;
++        return NULL;
++    }
++
++    if (FAILED(IAudioClient_GetCurrentPadding(wv->client, &padding))) {
++        *size = 0;
++        return NULL;
++    }
++    if (padding >= wv->buffer_frames) {
++        wv->underruns++;
++        *size = 0;
++        return NULL;
++    }
++
++    free_bytes = (size_t)(wv->buffer_frames - padding) * wv->frame_bytes;
++    if (*size > free_bytes) {
++        *size = free_bytes;
++    }
++    frames = (UINT32)(*size / wv->frame_bytes);
++    if (!frames) {
++        *size = 0;
++        return NULL;
++    }
++
++    hr = IAudioRenderClient_GetBuffer(wv->render, frames, &data);
++    if (FAILED(hr)) {
++        wasapi_logerr(hr, "Could not get a render buffer\n");
++        *size = 0;
++        return NULL;
++    }
++
++    *size = (size_t)frames * wv->frame_bytes;
++    return data;
++}
++
++static void wasapi_put_buffer_out(HWVoiceOut *hw, void *buf, size_t size)
++{
++    WasapiVoiceOut *wv = (WasapiVoiceOut *)hw;
++    UINT32 frames = (UINT32)(size / wv->frame_bytes);
++
++    if (!wv->render || !frames) {
++        return;
++    }
++    if (FAILED(IAudioRenderClient_ReleaseBuffer(wv->render, frames, 0))) {
++        AUD_log(AUDIO_CAP, "Could not release the render buffer\n");
++        return;
++    }
++    wv->frames_total += frames;
++}
++
++static void wasapi_enable_out(HWVoiceOut *hw, bool enable)
++{
++    WasapiVoiceOut *wv = (WasapiVoiceOut *)hw;
++    HRESULT hr;
++
++    if (!wv->client) {
++        return;
++    }
++    if (enable && !wv->started) {
++        hr = IAudioClient_Start(wv->client);
++        if (FAILED(hr)) {
++            wasapi_logerr(hr, "Could not start the render client\n");
++            return;
++        }
++        wv->started = true;
++    } else if (!enable && wv->started) {
++        IAudioClient_Stop(wv->client);
++        wv->started = false;
++    }
++}
++
++/* ------------------------------------------------------------------ */
++/* capture                                                             */
++/* ------------------------------------------------------------------ */
++
++static void wasapi_fini_in(HWVoiceIn *hw)
++{
++    WasapiVoiceIn *wv = (WasapiVoiceIn *)hw;
++
++    if (wv->client && wv->started) {
++        IAudioClient_Stop(wv->client);
++        wv->started = false;
++    }
++    if (wv->capture) {
++        IAudioCaptureClient_Release(wv->capture);
++        wv->capture = NULL;
++    }
++    if (wv->client) {
++        IAudioClient_Release(wv->client);
++        wv->client = NULL;
++    }
++    if (wv->event) {
++        CloseHandle(wv->event);
++        wv->event = NULL;
++    }
++    if (wv->fmt) {
++        CoTaskMemFree(wv->fmt);
++        wv->fmt = NULL;
++    }
++    if (wv->device) {
++        IMMDevice_Release(wv->device);
++        wv->device = NULL;
++    }
++}
++
++static int wasapi_init_in(HWVoiceIn *hw, struct audsettings *as,
++                          void *drv_opaque)
++{
++    WasapiState *s = drv_opaque;
++    WasapiVoiceIn *wv = (WasapiVoiceIn *)hw;
++    struct audsettings obt_as;
++    REFERENCE_TIME duration = (REFERENCE_TIME)s->buffer_ms * HNS_PER_MS;
++    HRESULT hr;
++
++    wv->s = s;
++    wv->device = wasapi_get_device(s, true, &error_abort);
++    if (!wv->device) {
++        return -1;
++    }
++
++    hr = IMMDevice_Activate(wv->device, &IID_IAudioClient, CLSCTX_ALL, NULL,
++                            (void **)&wv->client);
++    if (FAILED(hr)) {
++        wasapi_logerr(hr, "Could not activate capture IAudioClient\n");
++        goto fail;
++    }
++
++    hr = IAudioClient_GetMixFormat(wv->client, &wv->fmt);
++    if (FAILED(hr)) {
++        wasapi_logerr(hr, "Could not get the capture mix format\n");
++        goto fail;
++    }
++
++    hr = IAudioClient_Initialize(wv->client, AUDCLNT_SHAREMODE_SHARED,
++                                 AUDCLNT_STREAMFLAGS_EVENTCALLBACK, duration,
++                                 0, wv->fmt, NULL);
++    if (FAILED(hr)) {
++        wasapi_logerr(hr, "Could not initialize the capture client\n");
++        goto fail;
++    }
++
++    wv->event = CreateEvent(NULL, FALSE, FALSE, NULL);
++    if (!wv->event) {
++        AUD_log(AUDIO_CAP, "Could not create the capture event\n");
++        goto fail;
++    }
++    hr = IAudioClient_SetEventHandle(wv->client, wv->event);
++    if (FAILED(hr)) {
++        wasapi_logerr(hr, "Could not set the capture event handle\n");
++        goto fail;
++    }
++
++    hr = IAudioClient_GetBufferSize(wv->client, &wv->buffer_frames);
++    if (FAILED(hr)) {
++        wasapi_logerr(hr, "Could not get the capture buffer size\n");
++        goto fail;
++    }
++
++    hr = IAudioClient_GetService(wv->client, &IID_IAudioCaptureClient,
++                                 (void **)&wv->capture);
++    if (FAILED(hr)) {
++        wasapi_logerr(hr, "Could not get IAudioCaptureClient\n");
++        goto fail;
++    }
++
++    if (wasapi_fmt_to_settings(wv->fmt, &obt_as)) {
++        AUD_log(AUDIO_CAP, "Unsupported capture format\n");
++        goto fail;
++    }
++
++    audio_pcm_init_info(&hw->info, &obt_as);
++    wv->frame_bytes = hw->info.bytes_per_frame;
++    hw->samples = wv->buffer_frames;
++
++    AUD_log(AUDIO_CAP, "capture: %u Hz, %u ch, %u frames\n",
++            (unsigned)obt_as.freq, (unsigned)obt_as.nchannels,
++            (unsigned)wv->buffer_frames);
++    return 0;
++
++fail:
++    wasapi_fini_in(hw);
++    return -1;
++}
++
++static void *wasapi_get_buffer_in(HWVoiceIn *hw, size_t *size)
++{
++    WasapiVoiceIn *wv = (WasapiVoiceIn *)hw;
++    UINT32 frames = 0;
++    DWORD flags = 0;
++    BYTE *data = NULL;
++    HRESULT hr;
++
++    if (!wv->capture) {
++        *size = 0;
++        return NULL;
++    }
++
++    hr = IAudioCaptureClient_GetBuffer(wv->capture, &data, &frames, &flags,
++                                       NULL, NULL);
++    if (FAILED(hr) || !frames) {
++        *size = 0;
++        return NULL;
++    }
++
++    if (flags & AUDCLNT_BUFFERFLAGS_SILENT) {
++        memset(data, 0, (size_t)frames * wv->frame_bytes);
++    }
++    if (*size < (size_t)frames * wv->frame_bytes) {
++        /*
++         * The generic core asks for at most its own ring size, which is
++         * derived from hw->samples (== buffer_frames), so this cannot
++         * happen in practice; do not lose the packet if it ever does.
++         */
++        frames = (UINT32)(*size / wv->frame_bytes);
++    }
++
++    *size = (size_t)frames * wv->frame_bytes;
++    return data;
++}
++
++static void wasapi_put_buffer_in(HWVoiceIn *hw, void *buf, size_t size)
++{
++    WasapiVoiceIn *wv = (WasapiVoiceIn *)hw;
++    UINT32 frames = (UINT32)(size / wv->frame_bytes);
++
++    if (!wv->capture || !frames) {
++        return;
++    }
++    IAudioCaptureClient_ReleaseBuffer(wv->capture, frames);
++}
++
++static void wasapi_enable_in(HWVoiceIn *hw, bool enable)
++{
++    WasapiVoiceIn *wv = (WasapiVoiceIn *)hw;
++    HRESULT hr;
++
++    if (!wv->client) {
++        return;
++    }
++    if (enable && !wv->started) {
++        hr = IAudioClient_Start(wv->client);
++        if (FAILED(hr)) {
++            wasapi_logerr(hr, "Could not start the capture client\n");
++            return;
++        }
++        wv->started = true;
++    } else if (!enable && wv->started) {
++        IAudioClient_Stop(wv->client);
++        wv->started = false;
++    }
++}
++
++/* ------------------------------------------------------------------ */
++/* driver                                                              */
++/* ------------------------------------------------------------------ */
++
++static void *wasapi_audio_init(Audiodev *dev)
++{
++    WasapiState *s;
++    HRESULT hr;
++
++    /*
++     * QEMU's main thread may already have initialized COM (it does when the
++     * GTK/SDL display is active); RPC_E_CHANGED_MODE is fine, we just reuse
++     * whatever apartment the process already has.
++     */
++    CoInitializeEx(NULL, COINIT_MULTITHREADED);
++
++    s = g_new0(WasapiState, 1);
++    s->dev = dev;
++    s->exclusive = dev->u.wasapi.has_exclusive && dev->u.wasapi.exclusive;
++    s->buffer_ms = dev->u.wasapi.has_buffer_ms ? dev->u.wasapi.buffer_ms
++                                               : WASAPI_DEFAULT_BUFFER_MS;
++    if (s->buffer_ms < WASAPI_MIN_BUFFER_MS) {
++        s->buffer_ms = WASAPI_MIN_BUFFER_MS;
++    } else if (s->buffer_ms > WASAPI_MAX_BUFFER_MS) {
++        s->buffer_ms = WASAPI_MAX_BUFFER_MS;
++    }
++
++    hr = CoCreateInstance(&CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL,
++                          &IID_IMMDeviceEnumerator, (void **)&s->enumr);
++    if (FAILED(hr)) {
++        wasapi_logerr(hr, "Could not create the MMDevice enumerator\n");
++        g_free(s);
++        return NULL;
++    }
++
++    return s;
++}
++
++static void wasapi_audio_fini(void *opaque)
++{
++    WasapiState *s = opaque;
++
++    if (!s) {
++        return;
++    }
++    if (s->enumr) {
++        IMMDeviceEnumerator_Release(s->enumr);
++    }
++    g_free(s);
++}
++
++static struct audio_pcm_ops wasapi_pcm_ops = {
++    .init_out = wasapi_init_out,
++    .fini_out = wasapi_fini_out,
++    .write = audio_generic_write,
++    .buffer_get_free = wasapi_buffer_get_free,
++    .get_buffer_out = wasapi_get_buffer_out,
++    .put_buffer_out = wasapi_put_buffer_out,
++    .enable_out = wasapi_enable_out,
++
++    .init_in = wasapi_init_in,
++    .fini_in = wasapi_fini_in,
++    .read = audio_generic_read,
++    .get_buffer_in = wasapi_get_buffer_in,
++    .put_buffer_in = wasapi_put_buffer_in,
++    .enable_in = wasapi_enable_in,
++};
++
++static struct audio_driver wasapi_audio_driver = {
++    .name = "wasapi",
++    .descr = "Windows Audio Session API",
++    .init = wasapi_audio_init,
++    .fini = wasapi_audio_fini,
++    .pcm_ops = &wasapi_pcm_ops,
++    .max_voices_out = INT_MAX,
++    .max_voices_in = 1,
++    .voice_size_out = sizeof(WasapiVoiceOut),
++    .voice_size_in = sizeof(WasapiVoiceIn),
++};
++
++static void register_audio_wasapi(void)
++{
++    audio_driver_register(&wasapi_audio_driver);
++}
++
++type_init(register_audio_wasapi);
+diff --git a/meson.build b/meson.build
+index 6c77d96..3e78eec 100644
+--- a/meson.build
++++ b/meson.build
+@@ -1424,6 +1424,19 @@ if not get_option('dsound').auto() or (targetos == 'windows' and have_system)
+   endif
+ endif
+ 
++wasapi = not_found
++if not get_option('wasapi').auto() or (targetos == 'windows' and have_system)
++  if cc.has_header('mmdeviceapi.h') and cc.has_header('audioclient.h')
++    wasapi = declare_dependency(link_args: ['-lole32', '-lmmdevapi', '-luuid'])
++  endif
++
++  if not wasapi.found()
++    if get_option('wasapi').enabled()
++      error('WASAPI not found')
++    endif
++  endif
++endif
++
+ coreaudio = not_found
+ if not get_option('coreaudio').auto() or (targetos == 'darwin' and have_system)
+   coreaudio = dependency('appleframeworks', modules: 'CoreAudio',
+@@ -1932,6 +1945,7 @@ if have_system
+     'alsa': alsa.found(),
+     'coreaudio': coreaudio.found(),
+     'dsound': dsound.found(),
++    'wasapi': wasapi.found(),
+     'jack': jack.found(),
+     'oss': oss.found(),
+     'pa': pulse.found(),
+@@ -1945,7 +1959,7 @@ if have_system
+ 
+   # Default to native drivers first, OSS second, SDL third
+   audio_drivers_priority = \
+-    [ 'pa', 'coreaudio', 'dsound', 'sndio', 'oss' ] + \
++    [ 'pa', 'coreaudio', 'wasapi', 'dsound', 'sndio', 'oss' ] + \
+     (targetos == 'linux' ? [] : [ 'sdl' ])
+   audio_drivers_default = []
+   foreach k: audio_drivers_priority
+diff --git a/meson_options.txt b/meson_options.txt
+index c9baeda..e00eeb7 100644
+--- a/meson_options.txt
++++ b/meson_options.txt
+@@ -19,7 +19,7 @@ option('tls_priority', type : 'string', value : 'NORMAL',
+ option('default_devices', type : 'boolean', value : true,
+        description: 'Include a default selection of devices in emulators')
+ option('audio_drv_list', type: 'array', value: ['default'],
+-       choices: ['alsa', 'coreaudio', 'default', 'dsound', 'jack', 'oss', 'pa', 'pipewire', 'sdl', 'sndio'],
++       choices: ['alsa', 'coreaudio', 'default', 'dsound', 'jack', 'oss', 'pa', 'pipewire', 'sdl', 'sndio', 'wasapi'],
+        description: 'Set audio driver list')
+ option('block_drv_rw_whitelist', type : 'string', value : '',
+        description: 'set block driver read-write whitelist (by default affects only QEMU, not tools like qemu-img)')
+@@ -274,6 +274,8 @@ option('coreaudio', type: 'feature', value: 'auto',
+        description: 'CoreAudio sound support')
+ option('dsound', type: 'feature', value: 'auto',
+        description: 'DirectSound sound support')
++option('wasapi', type: 'feature', value: 'auto',
++       description: 'WASAPI sound support')
+ option('jack', type: 'feature', value: 'auto',
+        description: 'JACK sound support')
+ option('oss', type: 'feature', value: 'auto',
+diff --git a/qapi/audio.json b/qapi/audio.json
+index 519697c..a822f42 100644
+--- a/qapi/audio.json
++++ b/qapi/audio.json
+@@ -179,6 +179,32 @@
+     '*out':     'AudiodevPerDirectionOptions',
+     '*latency': 'uint32' } }
+ 
++##
++# @AudiodevWasapiOptions:
++#
++# Options of the WASAPI audio backend.
++#
++# @in: options of the capture stream
++#
++# @out: options of the playback stream
++#
++# @exclusive: open the endpoint in exclusive mode, bypassing the Windows
++#     mixer.  This removes the mixing latency but makes the device
++#     unavailable to other applications while the guest is running
++#     (default: off)
++#
++# @buffer-ms: total buffer duration in milliseconds (default: 20).  Values
++#     below ~10 ms only work reliably in exclusive mode.
++#
++# Since: 8.2
++##
++{ 'struct': 'AudiodevWasapiOptions',
++  'data': {
++    '*in':        'AudiodevPerDirectionOptions',
++    '*out':       'AudiodevPerDirectionOptions',
++    '*exclusive': 'bool',
++    '*buffer-ms': 'uint16' } }
++
+ ##
+ # @AudiodevJackPerDirectionOptions:
+ #
+@@ -462,6 +488,7 @@
+             { 'name': 'sdl', 'if': 'CONFIG_AUDIO_SDL' },
+             { 'name': 'sndio', 'if': 'CONFIG_AUDIO_SNDIO' },
+             { 'name': 'spice', 'if': 'CONFIG_SPICE' },
++            { 'name': 'wasapi', 'if': 'CONFIG_AUDIO_WASAPI' },
+             'wav' ] }
+ 
+ ##
+@@ -494,6 +521,8 @@
+                    'if': 'CONFIG_DBUS_DISPLAY' },
+     'dsound':    { 'type': 'AudiodevDsoundOptions',
+                    'if': 'CONFIG_AUDIO_DSOUND' },
++    'wasapi':    { 'type': 'AudiodevWasapiOptions',
++                   'if': 'CONFIG_AUDIO_WASAPI' },
+     'jack':      { 'type': 'AudiodevJackOptions',
+                    'if': 'CONFIG_AUDIO_JACK' },
+     'oss':       { 'type': 'AudiodevOssOptions',

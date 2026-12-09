@@ -1,0 +1,770 @@
+diff --git a/chardev/char-eum-input.c b/chardev/char-eum-input.c
+new file mode 100644
+index 0000000..3200626
+--- /dev/null
++++ b/chardev/char-eum-input.c
+@@ -0,0 +1,677 @@
++/*
++ * EUM low-latency input chardev
++ *
++ * This backend is the fast path used by the EUM Android emulator front-end
++ * (https://github.com/100bedo100momo-eng/eum-body).  The regular way to inject
++ * input into a running guest is the QMP command "input-send-event": every
++ * event travels as JSON through a control socket and is dispatched through the
++ * generic input layer, which costs a JSON parse, one QMP round-trip and,
++ * because QMP batches are flushed by the main loop, up to one loop iteration
++ * of additional delay.  On a 1280x720 touch title that shows up as 1-3 ms of
++ * avoidable input latency plus allocator churn.
++ *
++ * This chardev reads a fixed-size binary packet stream from a named pipe
++ * (Windows) or FIFO (POSIX) and injects the packets straight into the existing
++ * input core (qemu_input_queue_mtt(), qemu_input_queue_mtt_abs(),
++ * qemu_input_event_send_key_qcode()) from a high frequency timer, with exactly
++ * one SYN_REPORT per drain.
++ *
++ * Wire format: the 24 byte struct eum::InputPacket from
++ * core/include/eum/ring.hpp, little endian, no padding:
++ *
++ *   offset  size  field     meaning
++ *   0       8     qpc_us    host timestamp, QueryPerformanceCounter in us
++ *   8       2     type      0=touch 1=key 2=mode-switch 3=heartbeat
++ *   10      1     slot      multitouch slot 0..9
++ *   11      1     phase     touch: 0=down 1=move 2=up 3=cancel
++ *                           key:   0=down 1=up
++ *   12      2     pressure  0..65535, currently ignored by the guest side
++ *   14      2     flags     key packets only: QKeyCode number
++ *   16      4     x         normalised 0.0 .. 1.0 (touch)
++ *   20      4     y         normalised 0.0 .. 1.0 (touch)
++ *
++ * This is the same layout the host writes, verified by a static_assert() on
++ * the C++ side and by sizeof(EumInputPacket) here; see
++ * docs/12-qemu-input-protocol.md.
++ *
++ * Copyright (c) 2026 EUM contributors
++ *
++ * Permission is hereby granted, free of charge, to any person obtaining a copy
++ * of this software and associated documentation files (the "Software"), to deal
++ * in the Software without restriction, including without limitation the rights
++ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++ * copies of the Software, and to permit persons to whom the Software is
++ * furnished to do so, subject to the following conditions:
++ *
++ * The above copyright notice and this permission notice shall be included in
++ * all copies or substantial portions of the Software.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL
++ * THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
++ * THE SOFTWARE.
++ */
++
++#include "qemu/osdep.h"
++
++#ifdef CONFIG_SOFTMMU
++
++#include "qapi/error.h"
++#include "qapi/qapi-types-char.h"
++#include "qemu/module.h"
++#include "qemu/option.h"
++#include "qemu/timer.h"
++#include "chardev/char.h"
++#include "ui/input.h"
++
++#if defined(_WIN32)
++#include <windows.h>
++#else
++#include <errno.h>
++#include <fcntl.h>
++#include <time.h>
++#include <unistd.h>
++#endif
++
++#define EUM_INPUT_PACKET_SIZE 24
++/* Enough for ~16 ms of 240 Hz touch traffic before we have to drop. */
++#define EUM_INPUT_BUFFER_SIZE 4096
++#define EUM_INPUT_DEFAULT_POLL_US 250
++#define EUM_INPUT_MIN_POLL_US 50
++#define EUM_INPUT_MAX_POLL_US 20000
++#define EUM_INPUT_MAX_SLOTS 10
++/* Above this the host timestamp is considered bogus and re-synced. */
++#define EUM_INPUT_MAX_AGE_US 1000000
++#define EUM_INPUT_STATS_PERIOD_NS (5 * NANOSECONDS_PER_SECOND)
++
++enum {
++    EUM_INPUT_TYPE_TOUCH = 0,
++    EUM_INPUT_TYPE_KEY = 1,
++    EUM_INPUT_TYPE_MODE_SWITCH = 2,
++    EUM_INPUT_TYPE_HEARTBEAT = 3,
++};
++
++enum {
++    EUM_INPUT_PHASE_DOWN = 0,
++    EUM_INPUT_PHASE_MOVE = 1,
++    EUM_INPUT_PHASE_UP = 2,
++    EUM_INPUT_PHASE_CANCEL = 3,
++};
++
++/*
++ * Mirrors eum::InputPacket in core/include/eum/ring.hpp.  Keep the two in
++ * sync: the static assertion below and the C++ one are the contract.
++ */
++typedef struct EumInputPacket {
++    int64_t  qpc_us;
++    uint16_t type;
++    uint8_t  slot;
++    uint8_t  phase;
++    uint16_t pressure;
++    uint16_t flags;
++    float    x;
++    float    y;
++} QEMU_PACKED EumInputPacket;
++
++QEMU_BUILD_BUG_ON(sizeof(EumInputPacket) != EUM_INPUT_PACKET_SIZE);
++
++typedef struct EumInputChardev {
++    Chardev parent;
++
++    char *path;
++    int64_t poll_us;
++
++    uint8_t buf[EUM_INPUT_BUFFER_SIZE];
++    size_t buf_len;
++    bool connected;
++
++    QEMUTimer *timer;
++
++    /* host clock -> QEMU clock offset, used for the latency histogram */
++    int64_t clock_offset_us;
++    bool clock_synced;
++
++    /* statistics, printed every few seconds */
++    uint64_t packets;
++    uint64_t keys;
++    uint64_t touches;
++    uint64_t drops;
++    uint64_t overruns;
++    uint64_t age_samples;
++    uint64_t age_sum_us;
++    uint64_t age_max_us;
++    int64_t  stat_deadline_ns;
++
++#if defined(_WIN32)
++    HANDLE pipe;
++    OVERLAPPED ov_connect;
++    OVERLAPPED ov_read;
++    bool connect_pending;
++    bool read_pending;
++#else
++    int fd;
++#endif
++} EumInputChardev;
++
++typedef struct EumInputChardevClass {
++    ChardevClass parent_class;
++} EumInputChardevClass;
++
++DECLARE_INSTANCE_CHECKER(EumInputChardev, EUM_INPUT_CHARDEV,
++                         TYPE_CHARDEV_EUM_INPUT)
++
++static int64_t eum_input_host_us(void)
++{
++#if defined(_WIN32)
++    LARGE_INTEGER freq, now;
++
++    QueryPerformanceFrequency(&freq);
++    QueryPerformanceCounter(&now);
++    return (int64_t)(now.QuadPart * 1000000 / freq.QuadPart);
++#else
++    struct timespec ts;
++
++    clock_gettime(CLOCK_MONOTONIC, &ts);
++    return (int64_t)ts.tv_sec * 1000000 + ts.tv_nsec / 1000;
++#endif
++}
++
++/*
++ * The packet carries a host timestamp in the host's own time base.  We can
++ * not translate it to the guest clock (different origin per machine), but we
++ * can measure how old a packet already was when QEMU picked it up, which is
++ * exactly the part of the latency budget this component owns.  The offset is
++ * learned once and re-learned whenever a sample looks impossible.
++ */
++static uint64_t eum_input_packet_age_us(EumInputChardev *s, int64_t qpc_us)
++{
++    int64_t qemu_us = qemu_clock_get_ns(QEMU_CLOCK_REALTIME) / 1000;
++    int64_t age;
++
++    if (!s->clock_synced) {
++        s->clock_offset_us = qemu_us - qpc_us;
++        s->clock_synced = true;
++        return 0;
++    }
++
++    age = qemu_us - (qpc_us + s->clock_offset_us);
++    if (age < 0 || age > EUM_INPUT_MAX_AGE_US) {
++        /* clock went backwards (suspend/resume) or timestamp is garbage */
++        s->clock_offset_us = qemu_us - qpc_us;
++        return 0;
++    }
++    return (uint64_t)age;
++}
++
++/* Floats travel as raw IEEE-754 little endian words. */
++static float eum_input_le_float(float f)
++{
++    uint32_t bits;
++
++    memcpy(&bits, &f, sizeof(bits));
++    bits = le32_to_cpu(bits);
++    memcpy(&f, &bits, sizeof(f));
++    return f;
++}
++
++static int eum_input_scale(float v)
++{
++    if (v <= 0.0f) {
++        return 0;
++    }
++    if (v >= 1.0f) {
++        return 65535;
++    }
++    return (int)(v * 65535.0f + 0.5f);
++}
++
++static void eum_input_inject_touch(EumInputChardev *s,
++                                   const EumInputPacket *pkt)
++{
++    uint32_t slot = pkt->slot;
++    int x, y;
++
++    if (slot >= EUM_INPUT_MAX_SLOTS) {
++        s->drops++;
++        return;
++    }
++
++    x = eum_input_scale(pkt->x);
++    y = eum_input_scale(pkt->y);
++
++    switch (pkt->phase) {
++    case EUM_INPUT_PHASE_DOWN:
++        /* tracking id == slot keeps the mapping stable across events */
++        qemu_input_queue_mtt(NULL, INPUT_MULTI_TOUCH_TYPE_BEGIN,
++                             slot, (int)slot);
++        qemu_input_queue_mtt_abs(NULL, INPUT_AXIS_X, x, 0, 65535,
++                                 slot, (int)slot);
++        qemu_input_queue_mtt_abs(NULL, INPUT_AXIS_Y, y, 0, 65535,
++                                 slot, (int)slot);
++        break;
++    case EUM_INPUT_PHASE_MOVE:
++        qemu_input_queue_mtt_abs(NULL, INPUT_AXIS_X, x, 0, 65535,
++                                 slot, (int)slot);
++        qemu_input_queue_mtt_abs(NULL, INPUT_AXIS_Y, y, 0, 65535,
++                                 slot, (int)slot);
++        break;
++    case EUM_INPUT_PHASE_UP:
++        qemu_input_queue_mtt(NULL, INPUT_MULTI_TOUCH_TYPE_END, slot, -1);
++        break;
++    case EUM_INPUT_PHASE_CANCEL:
++        qemu_input_queue_mtt(NULL, INPUT_MULTI_TOUCH_TYPE_CANCEL, slot, -1);
++        break;
++    default:
++        s->drops++;
++        return;
++    }
++    s->touches++;
++}
++
++static void eum_input_inject_key(EumInputChardev *s, const EumInputPacket *pkt)
++{
++    QKeyCode code = (QKeyCode)pkt->flags;
++
++    /* Q_KEY_CODE__MAX is the generated sentinel for "one past the last" */
++    if (code >= Q_KEY_CODE__MAX || pkt->phase > EUM_INPUT_PHASE_MOVE) {
++        s->drops++;
++        return;
++    }
++
++    qemu_input_event_send_key_qcode(NULL, code,
++                                    pkt->phase == EUM_INPUT_PHASE_DOWN);
++    s->keys++;
++}
++
++/*
++ * Consume as many complete packets as the buffer holds and emit a single
++ * SYN_REPORT at the end: a burst that arrived between two timer ticks reaches
++ * the guest as one coherent frame instead of N separate ones.
++ */
++static size_t eum_input_drain(EumInputChardev *s)
++{
++    size_t off = 0;
++    size_t packets = 0;
++
++    while (s->buf_len - off >= EUM_INPUT_PACKET_SIZE) {
++        EumInputPacket pkt;
++        uint64_t age;
++
++        memcpy(&pkt, s->buf + off, sizeof(pkt));
++        off += EUM_INPUT_PACKET_SIZE;
++
++        pkt.qpc_us = (int64_t)le64_to_cpu((uint64_t)pkt.qpc_us);
++        pkt.type = le16_to_cpu(pkt.type);
++        pkt.pressure = le16_to_cpu(pkt.pressure);
++        pkt.flags = le16_to_cpu(pkt.flags);
++        pkt.x = eum_input_le_float(pkt.x);
++        pkt.y = eum_input_le_float(pkt.y);
++        s->packets++;
++
++        age = eum_input_packet_age_us(s, pkt.qpc_us);
++        s->age_samples++;
++        s->age_sum_us += age;
++        if (age > s->age_max_us) {
++            s->age_max_us = age;
++        }
++
++        switch (pkt.type) {
++        case EUM_INPUT_TYPE_TOUCH:
++            eum_input_inject_touch(s, &pkt);
++            break;
++        case EUM_INPUT_TYPE_KEY:
++            eum_input_inject_key(s, &pkt);
++            break;
++        case EUM_INPUT_TYPE_MODE_SWITCH:
++        case EUM_INPUT_TYPE_HEARTBEAT:
++            /* host-side concerns, nothing to inject */
++            break;
++        default:
++            s->drops++;
++            break;
++        }
++        packets++;
++    }
++
++    if (off > 0) {
++        memmove(s->buf, s->buf + off, s->buf_len - off);
++        s->buf_len -= off;
++    }
++
++    if (packets > 0) {
++        qemu_input_event_sync();
++    }
++
++    return packets;
++}
++
++static void eum_input_stats(EumInputChardev *s)
++{
++    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
++
++    if (now < s->stat_deadline_ns) {
++        return;
++    }
++    s->stat_deadline_ns = now + EUM_INPUT_STATS_PERIOD_NS;
++
++    fprintf(stderr,
++            "[eum-input] pkts=%" PRIu64 " touch=%" PRIu64 " keys=%" PRIu64
++            " drops=%" PRIu64 " overruns=%" PRIu64
++            " age_avg_us=%" PRIu64 " age_max_us=%" PRIu64 "\n",
++            s->packets, s->touches, s->keys, s->drops, s->overruns,
++            s->age_samples ? s->age_sum_us / s->age_samples : 0,
++            s->age_max_us);
++
++    s->age_samples = 0;
++    s->age_sum_us = 0;
++    s->age_max_us = 0;
++}
++
++static void eum_input_schedule(EumInputChardev *s)
++{
++    timer_mod_ns(s->timer,
++                 qemu_clock_get_ns(QEMU_CLOCK_REALTIME) + s->poll_us * 1000);
++}
++
++#if defined(_WIN32)
++
++static void eum_input_start_read(EumInputChardev *s)
++{
++    DWORD got = 0;
++
++    ResetEvent(s->ov_read.hEvent);
++    s->read_pending = true;
++    if (!ReadFile(s->pipe, s->buf + s->buf_len,
++                  (DWORD)(EUM_INPUT_BUFFER_SIZE - s->buf_len),
++                  &got, &s->ov_read)) {
++        if (GetLastError() != ERROR_IO_PENDING) {
++            s->read_pending = false;
++        }
++    }
++}
++
++static void eum_input_poll_win(EumInputChardev *s, Chardev *chr)
++{
++    DWORD got = 0;
++
++    if (!s->connected) {
++        if (!s->connect_pending) {
++            ResetEvent(s->ov_connect.hEvent);
++            s->connect_pending = true;
++            if (ConnectNamedPipe(s->pipe, &s->ov_connect)) {
++                s->connect_pending = false;
++                s->connected = true;
++            } else if (GetLastError() == ERROR_PIPE_CONNECTED) {
++                s->connect_pending = false;
++                s->connected = true;
++            } else if (GetLastError() != ERROR_IO_PENDING) {
++                s->connect_pending = false;
++                return;
++            }
++        } else if (GetOverlappedResult(s->pipe, &s->ov_connect, &got, FALSE)) {
++            s->connect_pending = false;
++            s->connected = true;
++        } else if (GetLastError() != ERROR_IO_INCOMPLETE) {
++            s->connect_pending = false;
++            return;
++        }
++
++        if (s->connected) {
++            qemu_chr_be_generic_open(chr);
++            eum_input_start_read(s);
++        }
++        return;
++    }
++
++    if (s->read_pending &&
++        GetOverlappedResult(s->pipe, &s->ov_read, &got, FALSE)) {
++        s->read_pending = false;
++        if (got == 0) {
++            /* client went away; accept the next one */
++            s->connected = false;
++            DisconnectNamedPipe(s->pipe);
++            return;
++        }
++        s->buf_len += got;
++        if (s->buf_len > EUM_INPUT_BUFFER_SIZE) {
++            s->overruns++;
++            s->buf_len = 0;
++        }
++        eum_input_drain(s);
++        eum_input_start_read(s);
++    } else if (s->read_pending && GetLastError() == ERROR_BROKEN_PIPE) {
++        s->read_pending = false;
++        s->connected = false;
++        DisconnectNamedPipe(s->pipe);
++    } else if (!s->read_pending && s->connected) {
++        eum_input_start_read(s);
++    }
++}
++
++static void eum_input_open_win(EumInputChardev *s, Error **errp)
++{
++    DWORD mode = PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT |
++                 PIPE_REJECT_REMOTE_CLIENTS;
++
++    s->pipe = CreateNamedPipeW(s->path,
++                               PIPE_ACCESS_INBOUND | FILE_FLAG_OVERLAPPED |
++                               FILE_FLAG_FIRST_PIPE_INSTANCE,
++                               mode, 1, 0, EUM_INPUT_BUFFER_SIZE, 0, NULL);
++    if (s->pipe == INVALID_HANDLE_VALUE) {
++        error_setg_win32(errp, GetLastError(),
++                         "eum-input: cannot create pipe '%s'", s->path);
++        return;
++    }
++
++    s->ov_connect.hEvent = CreateEvent(NULL, TRUE, FALSE, NULL);
++    s->ov_read.hEvent = CreateEvent(NULL, TRUE, FALSE, NULL);
++    if (!s->ov_connect.hEvent || !s->ov_read.hEvent) {
++        error_setg(errp, "eum-input: cannot create pipe events");
++    }
++}
++
++static void eum_input_close_win(EumInputChardev *s)
++{
++    if (s->ov_read.hEvent) {
++        CloseHandle(s->ov_read.hEvent);
++        s->ov_read.hEvent = NULL;
++    }
++    if (s->ov_connect.hEvent) {
++        CloseHandle(s->ov_connect.hEvent);
++        s->ov_connect.hEvent = NULL;
++    }
++    if (s->pipe && s->pipe != INVALID_HANDLE_VALUE) {
++        CloseHandle(s->pipe);
++        s->pipe = NULL;
++    }
++}
++
++#else /* !_WIN32 */
++
++static void eum_input_poll_posix(EumInputChardev *s, Chardev *chr)
++{
++    ssize_t got;
++
++    if (s->fd < 0) {
++        /* A FIFO cannot be opened before a writer shows up (ENXIO). */
++        s->fd = open(s->path, O_RDONLY | O_NONBLOCK);
++        if (s->fd < 0) {
++            return;
++        }
++        s->connected = true;
++        qemu_chr_be_generic_open(chr);
++    }
++
++    for (;;) {
++        got = read(s->fd, s->buf + s->buf_len,
++                   EUM_INPUT_BUFFER_SIZE - s->buf_len);
++        if (got > 0) {
++            s->buf_len += got;
++            if (s->buf_len == EUM_INPUT_BUFFER_SIZE) {
++                break;
++            }
++            continue;
++        }
++        if (got == 0) {
++            /* writer closed; reopen on the next tick */
++            close(s->fd);
++            s->fd = -1;
++            s->connected = false;
++            s->buf_len = 0;
++            return;
++        }
++        if (errno == EINTR) {
++            continue;
++        }
++        if (errno == EAGAIN || errno == EWOULDBLOCK) {
++            break;
++        }
++        close(s->fd);
++        s->fd = -1;
++        s->connected = false;
++        return;
++    }
++
++    if (s->buf_len == EUM_INPUT_BUFFER_SIZE) {
++        s->overruns++;
++        s->buf_len = 0;
++    }
++    eum_input_drain(s);
++}
++
++static void eum_input_open_posix(EumInputChardev *s, Error **errp)
++{
++    s->fd = open(s->path, O_RDONLY | O_NONBLOCK);
++    if (s->fd >= 0) {
++        s->connected = true;
++    } else if (errno != ENXIO && errno != ENOENT) {
++        error_setg_errno(errp, errno, "eum-input: cannot open '%s'", s->path);
++    }
++}
++
++static void eum_input_close_posix(EumInputChardev *s)
++{
++    if (s->fd >= 0) {
++        close(s->fd);
++        s->fd = -1;
++    }
++}
++
++#endif
++
++static void eum_input_timer(void *opaque)
++{
++    Chardev *chr = CHARDEV(opaque);
++    EumInputChardev *s = EUM_INPUT_CHARDEV(chr);
++
++#if defined(_WIN32)
++    eum_input_poll_win(s, chr);
++#else
++    eum_input_poll_posix(s, chr);
++#endif
++    eum_input_stats(s);
++    eum_input_schedule(s);
++}
++
++static void qemu_chr_open_eum_input(Chardev *chr, ChardevBackend *backend,
++                                    bool *be_opened, Error **errp)
++{
++    EumInputChardev *s = EUM_INPUT_CHARDEV(chr);
++    ChardevEumInput *cfg = backend->u.eum_input.data;
++
++    s->poll_us = cfg->has_poll_us ? cfg->poll_us
++                                  : EUM_INPUT_DEFAULT_POLL_US;
++    if (s->poll_us < EUM_INPUT_MIN_POLL_US) {
++        s->poll_us = EUM_INPUT_MIN_POLL_US;
++    } else if (s->poll_us > EUM_INPUT_MAX_POLL_US) {
++        s->poll_us = EUM_INPUT_MAX_POLL_US;
++    }
++
++#if defined(_WIN32)
++    eum_input_open_win(s, errp);
++#else
++    eum_input_open_posix(s, errp);
++#endif
++    if (*errp) {
++        return;
++    }
++
++    s->timer = timer_new_ns(QEMU_CLOCK_REALTIME, eum_input_timer, chr);
++    s->stat_deadline_ns = qemu_clock_get_ns(QEMU_CLOCK_REALTIME) +
++                          EUM_INPUT_STATS_PERIOD_NS;
++    /* The chardev becomes usable when the host connects; never block here. */
++    *be_opened = false;
++    eum_input_schedule(s);
++}
++
++static void qemu_chr_parse_eum_input(QemuOpts *opts, ChardevBackend *backend,
++                                     Error **errp)
++{
++    const char *path = qemu_opt_get(opts, "path");
++    ChardevEumInput *eum;
++
++    if (path == NULL) {
++        error_setg(errp, "eum-input: no pipe/fifo path given (path=)");
++        return;
++    }
++
++    backend->type = CHARDEV_BACKEND_KIND_EUM_INPUT;
++    eum = backend->u.eum_input.data = g_new0(ChardevEumInput, 1);
++    qemu_chr_parse_common(opts, qapi_ChardevEumInput_base(eum));
++    eum->path = g_strdup(path);
++    eum->has_poll_us = qemu_opt_find(opts, "poll-us") != NULL;
++    eum->poll_us = qemu_opt_get_number(opts, "poll-us",
++                                       EUM_INPUT_DEFAULT_POLL_US);
++}
++
++static int eum_input_chr_write(Chardev *chr, const uint8_t *buf, int len)
++{
++    /* Input is one-way: anything the guest writes is discarded. */
++    return len;
++}
++
++static void char_eum_input_class_init(ObjectClass *oc, void *data)
++{
++    ChardevClass *cc = CHARDEV_CLASS(oc);
++
++    cc->parse = qemu_chr_parse_eum_input;
++    cc->open = qemu_chr_open_eum_input;
++    cc->chr_write = eum_input_chr_write;
++}
++
++static void eum_input_instance_finalize(Object *obj)
++{
++    EumInputChardev *s = EUM_INPUT_CHARDEV(obj);
++
++    if (s->timer) {
++        timer_del(s->timer);
++        timer_free(s->timer);
++        s->timer = NULL;
++    }
++#if defined(_WIN32)
++    eum_input_close_win(s);
++#else
++    eum_input_close_posix(s);
++#endif
++    g_free(s->path);
++}
++
++static const TypeInfo char_eum_input_type_info = {
++    .name = TYPE_CHARDEV_EUM_INPUT,
++    .parent = TYPE_CHARDEV,
++    .instance_size = sizeof(EumInputChardev),
++    .instance_finalize = eum_input_instance_finalize,
++    .class_init = char_eum_input_class_init,
++};
++
++static void register_types(void)
++{
++    type_register_static(&char_eum_input_type_info);
++}
++
++type_init(register_types);
++
++#endif /* CONFIG_SOFTMMU */
+diff --git a/chardev/meson.build b/chardev/meson.build
+index 6d56ad3..161d0ea 100644
+--- a/chardev/meson.build
++++ b/chardev/meson.build
+@@ -10,6 +10,7 @@ chardev_ss.add(files(
+   'char-socket.c',
+   'char-stdio.c',
+   'char-udp.c',
++  'char-eum-input.c',
+   'char.c',
+ ))
+ chardev_ss.add(when: 'CONFIG_POSIX', if_true: [files(
+diff --git a/include/chardev/char.h b/include/chardev/char.h
+index 01df55f..46d0daf 100644
+--- a/include/chardev/char.h
++++ b/include/chardev/char.h
+@@ -233,6 +233,7 @@ OBJECT_DECLARE_TYPE(Chardev, ChardevClass, CHARDEV)
+ #define TYPE_CHARDEV_NULL "chardev-null"
+ #define TYPE_CHARDEV_MUX "chardev-mux"
+ #define TYPE_CHARDEV_RINGBUF "chardev-ringbuf"
++#define TYPE_CHARDEV_EUM_INPUT "chardev-eum-input"
+ #define TYPE_CHARDEV_PTY "chardev-pty"
+ #define TYPE_CHARDEV_CONSOLE "chardev-console"
+ #define TYPE_CHARDEV_STDIO "chardev-stdio"
+diff --git a/qapi/char.json b/qapi/char.json
+index c1bab7b..f9207fc 100644
+--- a/qapi/char.json
++++ b/qapi/char.json
+@@ -466,6 +466,8 @@
+ #
+ # @ringbuf: Since 1.6
+ #
++# @eum-input: EUM low-latency input pipe (since 8.2)
++#
+ # @memory: Since 1.5
+ #
+ # Since: 1.4
+@@ -492,6 +494,7 @@
+             { 'name': 'dbus', 'if': 'CONFIG_DBUS_DISPLAY' },
+             'vc',
+             'ringbuf',
++            'eum-input',
+             # next one is just for compatibility
+             'memory' ] }
+ 
+@@ -603,6 +606,33 @@
+ { 'struct': 'ChardevRingbufWrapper',
+   'data': { 'data': 'ChardevRingbuf' } }
+ 
++##
++# @ChardevEumInput:
++#
++# Configuration info for the EUM low-latency input backend.
++#
++# @path: named pipe (Windows) or FIFO (POSIX) the front-end connects to and
++#        writes 24 byte input packets to
++#
++# @poll-us: polling interval in microseconds (default 250).
++#
++# Since: 8.2
++##
++{ 'struct': 'ChardevEumInput',
++  'data': { 'path': 'str',
++            '*poll-us': 'int' },
++  'base': 'ChardevCommon' }
++
++##
++# @ChardevEumInputWrapper:
++#
++# Not a real qapi struct.  Not to be used in new code.
++#
++# Since: 8.2
++##
++{ 'struct': 'ChardevEumInputWrapper',
++  'data': { 'data': 'ChardevEumInput' } }
++
+ ##
+ # @ChardevBackend:
+ #
+@@ -638,6 +668,7 @@
+                       'if': 'CONFIG_DBUS_DISPLAY' },
+             'vc': 'ChardevVCWrapper',
+             'ringbuf': 'ChardevRingbufWrapper',
++            'eum-input': 'ChardevEumInputWrapper',
+             # next one is just for compatibility
+             'memory': 'ChardevRingbufWrapper' } }
+ 

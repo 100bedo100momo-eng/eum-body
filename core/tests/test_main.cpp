@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <atomic>
 #include <cmath>
+#include <cstddef>
 #include <cstdio>
 #include <filesystem>
 #include <cstdio>
@@ -648,6 +649,34 @@ void test_diagnostics() {
     CHECK(r2.score < 100);
 }
 
+// The 24 byte on-wire packet is a contract between three implementations:
+// this header, qemu-patch/0001 (chardev/char-eum-input.c, QEMU_BUILD_BUG_ON)
+// and scripts/eum-input-send.py (struct.Struct("<qHBBHHff")). The offsets are
+// spelled out in docs/12-qemu-input-protocol.md; if somebody reorders the
+// struct, one of the three breaks silently at runtime, so pin it here.
+void test_input_packet_abi() {
+    section("input-packet/abi-size");
+    CHECK_EQ(sizeof(InputPacket), 24u);
+    CHECK_EQ(alignof(InputPacket), 8u);
+
+    section("input-packet/abi-offsets");
+    CHECK_EQ(offsetof(InputPacket, qpc_us), 0u);
+    CHECK_EQ(offsetof(InputPacket, type), 8u);
+    CHECK_EQ(offsetof(InputPacket, slot), 10u);
+    CHECK_EQ(offsetof(InputPacket, phase), 11u);
+    CHECK_EQ(offsetof(InputPacket, pressure), 12u);
+    CHECK_EQ(offsetof(InputPacket, flags), 14u);
+    CHECK_EQ(offsetof(InputPacket, x), 16u);
+    CHECK_EQ(offsetof(InputPacket, y), 20u);
+    CHECK_EQ(sizeof(InputPacket::type), 2u);
+    CHECK_EQ(sizeof(InputPacket::slot), 1u);
+    CHECK_EQ(sizeof(InputPacket::flags), 2u);
+
+    section("input-packet/trivial-copy");
+    CHECK(std::is_trivially_copyable_v<InputPacket>);
+    CHECK(std::is_standard_layout_v<InputPacket>);
+}
+
 }  // namespace
 
 int main() {
@@ -656,6 +685,7 @@ int main() {
     test_keymap();
     test_input();
     test_ring();
+    test_input_packet_abi();
     test_config_and_plan();
     test_decision_c_gates();
     test_diagnostics();
