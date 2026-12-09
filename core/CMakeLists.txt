@@ -33,8 +33,10 @@ if(WIN32)
     src/platform/windows/audio_win.cpp
     src/platform/windows/launcher_win.cpp
   )
-  target_link_libraries(eum_core PUBLIC powrprof ole32 uuid avrt shlwapi version)
+  target_link_libraries(eum_core PUBLIC powrprof ole32 uuid avrt shlwapi version psapi user32 gdi32
+                                        shell32 advapi32)
   target_compile_definitions(eum_core PUBLIC UNICODE _UNICODE)
+  target_sources(eum_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include/eum/win.hpp)
 endif()
 
 add_executable(eum apps/eum_cli.cpp)

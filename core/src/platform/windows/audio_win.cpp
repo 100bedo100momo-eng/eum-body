@@ -20,6 +20,8 @@
 #include <cstdint>
 #include <cstring>
 
+#include "eum/win.hpp"
+
 #include "eum/ring.hpp"
 
 using Microsoft::WRL::ComPtr;
@@ -67,6 +69,7 @@ public:
         format_ = fmt;
 
         const REFERENCE_TIME dur = static_cast<REFERENCE_TIME>(cfg_.period_ms) * 10'000;
+        (void)dur;
         DWORD flags = AUDCLNT_STREAMFLAGS_EVENTCALLBACK;
         if (cfg_.exclusive) flags |= AUDCLNT_STREAMFLAGS_EXCLUSIVE;
 
@@ -100,7 +103,7 @@ public:
 
         // Audio clock: the number of frames the engine has consumed is the
         // only trustworthy reference for A/V sync.
-        if (FAILED(client_->GetService(IID_PPV_ARGS(&render_)))) return false;
+        if (FAILED(client_->GetService(IID_PPV_ARGS(render_.GetAddressOf())))) return false;
         render_->GetBufferSize(&buffer_frames_);
         running_.store(true, std::memory_order_release);
         thread_ = std::thread(&WasapiSink::loop, this);

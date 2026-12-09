@@ -50,4 +50,28 @@ Accel choose_accel(const HostFacts& h, std::vector<Issue>* notes);
 std::string overlay_path(const VmConfig& c);
 std::string pipe_name(const VmConfig& c, const char* kind);
 
+// ---------------------------------------------------------------------------
+// Quick Boot snapshot bookkeeping.
+// A snapshot captures guest RAM + GPU state. It is only reusable while the VM
+// shape is identical, so every config that affects that state is hashed. When
+// the hash differs we cold boot instead of restoring a mismatched image (which
+// is exactly how competitors end up with black screens and corrupted userdata).
+// ---------------------------------------------------------------------------
+std::string config_hash(const VmConfig& c);
+std::string snapshot_meta_path(const VmConfig& c);
+
+struct SnapshotMeta {
+    bool present = false;
+    std::string config_hash;
+    long long created_unix = 0;
+};
+
+SnapshotMeta read_snapshot_meta(const VmConfig& c);
+bool write_snapshot_meta(const VmConfig& c);
+// True when a snapshot exists AND matches this config. `why_not` gets a
+// user-facing reason when it returns false.
+bool snapshot_usable(const VmConfig& c, std::string* why_not = nullptr);
+// Fills c.snapshot_available from the metadata on disk.
+void refresh_snapshot_state(VmConfig& c);
+
 }  // namespace eum

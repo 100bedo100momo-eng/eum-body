@@ -108,17 +108,18 @@ double Profile::sensitivity_for(ScopeState s) const {
 }
 
 // ---------------------------------------------------------------------------
-// Default PUBG Mobile layout (landscape, normalised coordinates).
+// Default layout for a landscape x86_64 mobile shooter (normalised coords).
 // Values were chosen for a 1280x720+ viewport: the fire button and the ADS
 // button are kept large enough to hit without a "fat finger" tolerance layer,
 // while the joystick stays clear of the movement-critical left thumb zone.
 // ---------------------------------------------------------------------------
-Profile default_pubg_profile() {
+Profile default_shooter_profile() {
     Profile p;
-    p.name = "PUBG Mobile - Default";
-    p.game = "PUBG Mobile";
+    p.name = "Shooter (x86_64) - Default";
+    p.game = "Generic x86_64 mobile shooter";
     p.author = "EUM";
-    p.note = "Controls only. No recoil/aim assistance of any kind - see docs/06-legal-risk-no-cheat.md";
+    p.note =
+        "Controls only. No recoil/aim assistance of any kind - see docs/06-legal-risk-no-cheat.md";
 
     p.bindings = {
         make_binding("move", "WASD", ActionKind::Move, Rect{0.055, 0.640, 0.215, 0.290},

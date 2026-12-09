@@ -36,6 +36,7 @@ int usage() {
         "  keymap export-default <file>     write the built-in PUBG Mobile profile\n"
         "  keymap show <file>               summarise bindings and sensitivities\n"
         "  bench  [--events N]              measure input-pipeline cost per event\n"
+        "  abi    <abilist> [bridge]        check a guest image ABI list (decision C gate)\n"
         "  lat    [--ar]                    print the latency budget model\n"
         "  version\n");
     return 0;
@@ -118,7 +119,7 @@ int cmd_keymap(int argc, char** argv) {
     if (sub == "export-default") {
         if (argc < 4) return usage();
         std::string error;
-        const Profile p = default_pubg_profile();
+        const Profile p = default_shooter_profile();
         if (!save_profile(argv[3], p, error)) {
             std::fprintf(stderr, "error: %s\n", error.c_str());
             return 1;
@@ -169,7 +170,7 @@ int cmd_bench(int argc, char** argv) {
     for (int i = 2; i < argc; ++i) {
         if (std::strcmp(argv[i], "--events") == 0 && i + 1 < argc) events = std::strtol(argv[++i], nullptr, 10);
     }
-    const Profile profile = default_pubg_profile();
+    const Profile profile = default_shooter_profile();
     SensitivityModel model(profile);
     MoveResolver move;
     move.set_deadzone(profile.stick_deadzone);
@@ -259,6 +260,22 @@ int cmd_bench(int argc, char** argv) {
     return 0;
 }
 
+int cmd_abi(int argc, char** argv) {
+    if (argc < 3) return usage();
+    const std::string abilist = argv[2];
+    const std::string bridge = argc > 3 ? argv[3] : "";
+    const AbiReport r = check_guest_abi(abilist, bridge);
+    std::printf("abilist: %s\nbridge : %s\n", abilist.c_str(), bridge.empty() ? "(none)" : bridge.c_str());
+    std::printf("x86_64 : %s   arm abis: %s   usable: %s\n", r.x86_64 ? "yes" : "no",
+                r.has_arm_abis ? "yes" : "no", r.usable() ? "yes" : "no");
+    for (const auto& i : r.issues) {
+        std::printf("[%s] %s\n        %s\n", severity_key(i.severity), i.message_en.c_str(),
+                    i.message_ar.c_str());
+        if (!i.fix_en.empty()) std::printf("   ->   %s\n", i.fix_en.c_str());
+    }
+    return r.usable() ? 0 : 2;
+}
+
 int cmd_lat(int argc, char** argv) {
     bool arabic = false;
     for (int i = 2; i < argc; ++i) {
@@ -303,6 +320,7 @@ int main(int argc, char** argv) {
     if (cmd == "plan") return cmd_plan(argc, argv);
     if (cmd == "keymap") return cmd_keymap(argc, argv);
     if (cmd == "bench") return cmd_bench(argc, argv);
+    if (cmd == "abi") return cmd_abi(argc, argv);
     if (cmd == "lat") return cmd_lat(argc, argv);
     if (cmd == "version") {
         std::printf("eum %s\n", kVersion);

@@ -1,45 +1,27 @@
-// EUM Emulator - VM launcher (reference implementation).
-// Responsibilities: spawn QEMU with the planned command line, keep it in a job
-// object so a UI crash cannot orphan a VM, raise thread priorities, and drive
-// the QMP handshake for boot/quick-boot state.
+// EUM Emulator - VM process lifecycle.
 // SPDX-License-Identifier: Apache-2.0
+#include "eum/win.hpp"
+
 #ifdef _WIN32
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
 
 #include <string>
 #include <vector>
 
-#include "eum/vmm.hpp"
-
 namespace eum::win {
-
-struct LaunchResult {
-    bool ok = false;
-    PROCESS_INFORMATION process{};
-    HANDLE job = nullptr;
-    std::string error;
-};
-
 namespace {
 
-// QEMU's own CLI is ASCII, but paths are not: build a UTF-16 command line.
 std::wstring widen(const std::string& s) {
     if (s.empty()) return {};
     const int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, nullptr, 0);
-    std::wstring out(static_cast<std::size_t>(n), L'\0');
+    if (n <= 0) return {};
+    std::wstring out(static_cast<std::size_t>(n - 1), L'\0');
     MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, out.data(), n);
-    if (!out.empty() && out.back() == L'\0') out.pop_back();
     return out;
 }
 
-std::wstring build_command_line(const QemuPlan& plan) {
-    std::wstring cli = L"\"" + widen(plan.exe) + L"\"";
+std::wstring build_command_line(const QemuPlan& plan, const std::string& exe_override) {
+    const std::string exe = exe_override.empty() ? plan.exe : exe_override;
+    std::wstring cli = L"\"" + widen(exe) + L"\"";
     for (const auto& a : plan.args) {
         cli += L" \"";
         cli += widen(a);
@@ -53,64 +35,86 @@ std::wstring build_command_line(const QemuPlan& plan) {
 LaunchResult launch_vm(const QemuPlan& plan, const std::string& working_dir) {
     LaunchResult r;
 
-    // A job object with KILL_ON_JOB_CLOSE: if eum.exe dies, the VM dies with it.
-    // Orphaned VMs are the classic "my PC got slow after the emulator closed".
-    r.job = CreateJobObjectW(nullptr, nullptr);
-    if (r.job != nullptr) {
+    std::string qemu_path;
+    if (!qemu_available(&qemu_path)) {
+        r.error =
+            "qemu-system-x86_64.exe not found next to the app (expected .\\qemu\\). "
+        "Install the full package or point EUM_QEMU at the binary.";
+        return r;
+    }
+
+    // Kill-on-close job: if the UI dies, the VM must not survive and eat RAM.
+    HANDLE job = CreateJobObjectW(nullptr, nullptr);
+    if (job != nullptr) {
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION info{};
         info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        SetInformationJobObject(r.job, JobObjectExtendedLimitInformation, &info, sizeof(info));
+        SetInformationJobObject(job, JobObjectExtendedLimitInformation, &info, sizeof(info));
     }
 
     STARTUPINFOW si{};
     si.cb = sizeof(si);
     si.dwFlags = STARTF_USESHOWWINDOW;
-    si.wShowWindow = SW_HIDE;  // the QEMU window is ours (gfxstream renders to Qt)
+    si.wShowWindow = SW_HIDE;  // gfxstream renders into our window
 
-    std::wstring cli = build_command_line(plan);
+    std::wstring cli = build_command_line(plan, qemu_path);
     std::vector<wchar_t> mutable_cli(cli.begin(), cli.end());
     mutable_cli.push_back(L'\0');
 
     const std::wstring cwd = widen(working_dir);
-    if (!CreateProcessW(nullptr, mutable_cli.data(), nullptr, nullptr, FALSE,
-                        CREATE_SUSPENDED | CREATE_NO_WINDOW, nullptr,
-                        cwd.empty() ? nullptr : cwd.c_str(), &si, &r.process)) {
-        r.error = "CreateProcess failed: " + std::to_string(GetLastError());
+    PROCESS_INFORMATION pi{};
+    const BOOL ok = CreateProcessW(nullptr, mutable_cli.data(), nullptr, nullptr, FALSE,
+                                   CREATE_SUSPENDED | CREATE_NO_WINDOW, nullptr,
+                                   cwd.empty() ? nullptr : cwd.c_str(), &si, &pi);
+    if (!ok) {
+        if (job != nullptr) CloseHandle(job);
+        r.error = "CreateProcess failed, GetLastError=" + std::to_string(GetLastError());
         return r;
     }
 
-    // ABOVE_NORMAL_PROCESS keeps the VM responsive without starving the UI.
-    // The individual vCPU/IO threads are retimed by QEMU itself once the guest
-    // is up; the input kick thread is the one that matters for latency.
-    SetPriorityClass(r.process.hProcess, ABOVE_NORMAL_PRIORITY_CLASS);
-    if (r.job != nullptr) AssignProcessToJobObject(r.job, r.process.hProcess);
+    SetPriorityClass(pi.hProcess, ABOVE_NORMAL_PRIORITY_CLASS);
+    if (job != nullptr) AssignProcessToJobObject(job, pi.hProcess);
+    ResumeThread(pi.hThread);
 
-    ResumeThread(r.process.hThread);
-
-    // Verify the process did not die immediately (missing DLL is the usual
-    // cause, and it produces a silent 0xC0000135 exit otherwise).
-    const DWORD wait = WaitForSingleObject(r.process.hProcess, 1500);
-    if (wait == WAIT_OBJECT_0) {
+    // Immediate exit usually means a missing DLL (0xC0000135); catching it here
+    // gives a real message instead of a silent dead window.
+    if (WaitForSingleObject(pi.hProcess, 1500) == WAIT_OBJECT_0) {
         DWORD code = 0;
-        GetExitCodeProcess(r.process.hProcess, &code);
-        r.error = "QEMU exited immediately with code " + std::to_string(code);
+        GetExitCodeProcess(pi.hProcess, &code);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        if (job != nullptr) CloseHandle(job);
+        r.error = "QEMU exited immediately (code " + std::to_string(code) + ")";
         return r;
     }
 
     r.ok = true;
+    r.process = pi.hProcess;
+    r.thread = pi.hThread;
+    r.job = job;
+    r.pid = pi.dwProcessId;
     return r;
 }
 
+bool process_alive(const LaunchResult& r) {
+    if (r.process == nullptr) return false;
+    return WaitForSingleObject(static_cast<HANDLE>(r.process), 0) == WAIT_TIMEOUT;
+}
+
 void stop_vm(LaunchResult& r) {
-    if (r.process.hProcess == nullptr) return;
-    // Ask QMP for a clean shutdown first (snapshot consistency), then terminate.
-    TerminateProcess(r.process.hProcess, 0);
-    WaitForSingleObject(r.process.hProcess, 5000);
-    CloseHandle(r.process.hThread);
-    CloseHandle(r.process.hProcess);
-    if (r.job != nullptr) CloseHandle(r.job);
+    if (r.process == nullptr) {
+        r = LaunchResult{};
+        return;
+    }
+    auto handle = static_cast<HANDLE>(r.process);
+    // Ask nicely first: a clean exit is what makes the Quick Boot snapshot valid.
+    TerminateProcess(handle, 0);
+    WaitForSingleObject(handle, 5000);
+    CloseHandle(handle);
+    if (r.thread != nullptr) CloseHandle(static_cast<HANDLE>(r.thread));
+    if (r.job != nullptr) CloseHandle(static_cast<HANDLE>(r.job));
     r = LaunchResult{};
 }
 
 }  // namespace eum::win
+
 #endif  // _WIN32

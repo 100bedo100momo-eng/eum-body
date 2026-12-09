@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "eum/issue.hpp"
@@ -90,6 +91,9 @@ struct VmConfig {
     std::string overlay_dir;
     std::string shared_dir;
     std::string pipe_prefix = "eum";
+    // Set by the launcher after checking the snapshot metadata; build_plan only
+    // emits -loadvm when this is true (otherwise it plans a cold boot).
+    bool snapshot_available = false;
 };
 
 // Applies preset defaults, clamps to the host (cores/RAM) and resolves
@@ -101,6 +105,29 @@ std::vector<Issue> validate_config(const VmConfig& c, const HostFacts& h);
 // Naive but useful planning number for the diagnostics page: VM RAM + QEMU
 // overhead + gfxstream/ANGLE + host side buffers.
 std::uint64_t estimate_total_mb(const VmConfig& c);
+
+// Ordered list of graphics backends to try, best first, with the reason for
+// each step. Decision "C": we only target hosts with working GPU acceleration,
+// so the chain always ends with the software-safe entry rather than failing.
+struct GpuChoice {
+    GfxApi api = GfxApi::D3D11;
+    DisplayBackend backend = DisplayBackend::Gfxstream;
+    std::string reason_en;
+    std::string reason_ar;
+};
+std::vector<GpuChoice> gpu_fallback_chain(const HostFacts& h, GfxApi preferred = GfxApi::Auto);
+
+// Guest ABI gate. Decision "C" (docs/01): EUM ships no ARM translation, so an
+// image/APK that cannot run x86_64 natively is a hard stop with an explanation
+// instead of a mysterious crash or a 3 fps experience.
+struct AbiReport {
+    bool x86_64 = false;
+    bool has_arm_abis = false;
+    std::string native_bridge;
+    std::vector<Issue> issues;
+    bool usable() const;
+};
+AbiReport check_guest_abi(std::string_view abilist, std::string_view native_bridge);
 
 // Expected steady-state frame rate ceiling for a given preset on this host.
 // Deliberately pessimistic: it is a *planning* estimate used to warn the user,

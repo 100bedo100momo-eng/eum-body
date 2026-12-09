@@ -4,6 +4,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstdio>
+#include <cstdio>
 #include <cstring>
 #include <string>
 #include <thread>
@@ -83,7 +84,7 @@ void test_json() {
 // ---------------------------------------------------------------------------
 void test_keymap() {
     section("keymap/default-profile");
-    const Profile p = default_pubg_profile();
+    const Profile p = default_shooter_profile();
     const auto issues = validate(p);
     CHECK(!has_blocking(issues));
     CHECK(p.bindings.size() >= 15);
@@ -199,7 +200,7 @@ void test_keymap() {
 // ---------------------------------------------------------------------------
 void test_input() {
     section("input/no-acceleration");
-    Profile p = default_pubg_profile();
+    Profile p = default_shooter_profile();
     SensitivityModel model(p);
     model.set_state(ScopeState::Hip);
     const LookDelta a = model.on_mouse(100.0, 0.0);
@@ -438,6 +439,7 @@ void test_config_and_plan() {
     cfg.image_base = "C:/EUM/images/system.qcow2";
     cfg.overlay_dir = "C:/EUM/instances";
     cfg.instance_name = "main";
+    cfg.snapshot_available = true;  // launcher sets this from the snapshot metadata
     const QemuPlan plan = build_plan(cfg, weak);
     const std::string cli = plan.command_line();
     CHECK(contains(cli, "-accel whpx"));
@@ -475,6 +477,116 @@ void test_config_and_plan() {
     CHECK(parsed.ok);
     CHECK(parsed.value.at("accel").as_string() == "whpx");
     CHECK(parsed.value.at("args").items().size() > 10);
+}
+
+// ---------------------------------------------------------------------------
+void test_decision_c_gates() {
+    section("abi/x86_64-image-accepted");
+    {
+        const auto r = check_guest_abi("x86_64,x86", "");
+        CHECK(r.x86_64);
+        CHECK(!has_blocking(r.issues));
+        CHECK(r.usable());
+    }
+    section("abi/arm-only-image-rejected");
+    {
+        const auto r = check_guest_abi("arm64-v8a,armeabi-v7a", "");
+        CHECK(!r.x86_64);
+        CHECK(r.has_arm_abis);
+        CHECK(has_blocking(r.issues));
+        CHECK(!r.usable());
+        bool explanatory = false;
+        for (const auto& i : r.issues) {
+            if (i.code == "abi.arm_only" && i.message_ar.find("ترجمة") != std::string::npos) {
+                explanatory = true;
+            }
+        }
+        CHECK(explanatory);
+    }
+    section("abi/native-bridge-is-flagged-not-hidden");
+    {
+        const auto r = check_guest_abi("x86_64,x86,arm64-v8a", "libndk_translation.so");
+        CHECK(r.usable());               // x86_64 works, so not blocking
+        bool flagged = false;
+        for (const auto& i : r.issues) {
+            if (i.code == "abi.bridge_present") flagged = true;
+        }
+        CHECK(flagged);                  // we tell the user, we never ship it
+    }
+
+    section("snapshot/roundtrip");
+    {
+        HostFacts h;
+        h.physical_cores = 8;
+        h.ram_available_mb = 12 * 1024;
+        VmConfig c = make_config(h, Preset::Balanced);
+        c.overlay_dir = "/tmp";
+        c.instance_name = "snaptest";
+        c.instance_index = 7;
+        std::remove(snapshot_meta_path(c).c_str());
+        CHECK(!snapshot_usable(c));
+        CHECK(write_snapshot_meta(c));
+        CHECK(snapshot_usable(c));
+
+        // Any change that affects guest/GPU state must invalidate it.
+        VmConfig changed = c;
+        changed.ram_mb += 512;
+        CHECK(!snapshot_usable(changed));
+        VmConfig gfx = c;
+        gfx.gfx_api = GfxApi::OpenGL;
+        CHECK(!snapshot_usable(gfx));
+
+        VmConfig refreshed = changed;
+        refresh_snapshot_state(refreshed);
+        CHECK(!refreshed.snapshot_available);
+        std::remove(snapshot_meta_path(c).c_str());
+    }
+
+    section("gpu/fallback-chain");
+    {
+        HostFacts h;
+        h.gpu = GpuVendor::Intel;
+        const auto chain = gpu_fallback_chain(h);
+        CHECK(chain.size() >= 2);
+        CHECK(chain.front().api == GfxApi::D3D11);
+        CHECK(chain.front().backend == DisplayBackend::Gfxstream);
+        CHECK(chain.back().backend == DisplayBackend::Virgl);  // last resort is always virgl
+
+        HostFacts nv;
+        nv.gpu = GpuVendor::Nvidia;
+        const auto nvchain = gpu_fallback_chain(nv);
+        CHECK(nvchain.front().api == GfxApi::Vulkan);
+    }
+
+    section("memory/low-preset-under-3gb");
+    {
+        HostFacts weak;
+        weak.physical_cores = 4;
+        weak.ram_total_mb = 4 * 1024;
+        weak.ram_available_mb = 3 * 1024;
+        const VmConfig low = make_config(weak, Preset::Low);
+        CHECK(low.ram_mb <= 1792);
+        CHECK(estimate_total_mb(low) < 3 * 1024);
+    }
+
+    section("fps/native-model");
+    {
+        HostFacts weak;
+        weak.physical_cores = 4;
+        weak.ram_total_mb = 8 * 1024;
+        weak.gpu = GpuVendor::Intel;
+        const VmConfig low = make_config(weak, Preset::Low);
+        const int low_fps = estimate_fps_ceiling(low, weak);
+        CHECK(low_fps >= 30);
+        CHECK(low_fps < 120);
+
+        HostFacts strong;
+        strong.physical_cores = 8;
+        strong.ram_total_mb = 32 * 1024;
+        strong.gpu = GpuVendor::Nvidia;
+        const VmConfig high = make_config(strong, Preset::High);
+        CHECK(estimate_fps_ceiling(high, strong) > low_fps);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -538,6 +650,7 @@ int main() {
     test_input();
     test_ring();
     test_config_and_plan();
+    test_decision_c_gates();
     test_diagnostics();
     std::printf("\n%d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;

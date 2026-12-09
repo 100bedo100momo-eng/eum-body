@@ -18,7 +18,7 @@ namespace eum::ui {
 Backend::Backend(QObject* parent) : QObject(parent) {
     facts_ = probe_host();
     config_ = make_config(facts_, Preset::Balanced);
-    profile_ = default_pubg_profile();
+    profile_ = default_shooter_profile();
     report_ = run_diagnostics(facts_, config_);
     ready_ = report_.ready;
     score_ = report_.score;
@@ -255,7 +255,7 @@ bool Backend::loadProfile(const QString& path) {
 
 bool Backend::exportDefault(const QString& path) {
     std::string err;
-    return eum::save_profile(path.toStdString(), default_pubg_profile(), err);
+    return eum::save_profile(path.toStdString(), default_shooter_profile(), err);
 }
 
 void Backend::copyToClipboard(const QString& text) {

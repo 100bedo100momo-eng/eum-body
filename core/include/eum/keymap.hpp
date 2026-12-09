@@ -174,7 +174,8 @@ struct Profile {
 };
 
 // Default profile shipped with the installer ("ready from first launch").
-Profile default_pubg_profile();
+// Decision "C": it targets native x86_64 shooters in general, not one title.
+Profile default_shooter_profile();
 
 std::vector<Issue> validate(const Profile& p);
 // Macro policy: returns Error-severity issues for anything that could affect

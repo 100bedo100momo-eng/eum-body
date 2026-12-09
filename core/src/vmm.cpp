@@ -3,6 +3,10 @@
 #include "eum/vmm.hpp"
 
 #include <algorithm>
+#include <cstdio>
+#include <ctime>
+#include <fstream>
+#include <functional>
 #include <sstream>
 
 #include "eum/json.hpp"
@@ -190,14 +194,21 @@ QemuPlan build_plan(const VmConfig& c, const HostFacts& h) {
     add(plan, "-rtc");
     add(plan, "base=utc,clock=host");
 
-    if (c.quickboot) {
+    if (c.quickboot && c.snapshot_available) {
         add(plan, "-loadvm");
         add(plan, "quickboot");
         plan.notes.push_back(note(
             "boot.quickboot",
-            "Quick Boot: resumes the saved VM state (skips Android boot). Only valid if the snapshot exists.",
-            "الإقلاع السريع: بيكمل من حالة محفوظة (بدون إقلاع أندرويد كامل). لازم يكون فيه snapshot موجود.",
-            Severity::Info));
+            "Quick Boot: resumes the saved VM state (skips the Android boot).",
+            "الإقلاع السريع: بيكمل من حالة محفوظة (بدون إقلاع أندرويد كامل)."));
+    } else if (c.quickboot) {
+        plan.notes.push_back(note(
+            "boot.cold",
+            "Quick Boot is enabled but no valid snapshot matches this configuration: "
+            "the first start is a cold boot (25-40 s), a snapshot is written on a clean exit.",
+            "الإقلاع السريع مفعّل لكن مفيش snapshot مطابق للإعداد الحالي: أول تشغيل بارد (25-40 ثانية)، "
+            "وبيتحفظ snapshot عند الخروج النظيف.",
+            Severity::Warning));
     }
 
     add(plan, "-qmp");
@@ -241,5 +252,65 @@ std::string QemuPlan::summary_json() const {
     root["notes"] = notes;
     return json::dump(root, true);
 }
+
+}  // namespace eum
+
+namespace eum {
+
+std::string config_hash(const VmConfig& c) {
+    // Everything that ends up inside the saved guest/GPU state.
+    std::ostringstream ss;
+    ss << c.cores << '|' << c.ram_mb << '|' << c.width << 'x' << c.height << '@' << c.dpi << '|'
+       << gfx_api_key(c.gfx_api) << '|' << (c.display == DisplayBackend::Gfxstream ? "gs" : "vg") << '|'
+       << (c.vsync ? 1 : 0) << '|' << (c.audio ? 1 : 0) << '|' << c.image_base;
+    const std::size_t h = std::hash<std::string>{}(ss.str());
+    char buf[24];
+    std::snprintf(buf, sizeof(buf), "%016llx", static_cast<unsigned long long>(h));
+    return std::string(buf);
+}
+
+std::string snapshot_meta_path(const VmConfig& c) { return overlay_path(c) + ".snapshot.json"; }
+
+SnapshotMeta read_snapshot_meta(const VmConfig& c) {
+    SnapshotMeta meta;
+    std::ifstream in(snapshot_meta_path(c), std::ios::binary);
+    if (!in) return meta;
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    const auto parsed = json::parse(ss.str());
+    if (!parsed.ok || !parsed.value.is_object()) return meta;
+    meta.config_hash = parsed.value.at("config_hash").as_string();
+    meta.created_unix = static_cast<long long>(parsed.value.at("created_unix").as_number(0));
+    meta.present = !meta.config_hash.empty();
+    return meta;
+}
+
+bool write_snapshot_meta(const VmConfig& c) {
+    json::Value v = json::Value::object();
+    v["config_hash"] = json::Value(config_hash(c));
+    v["created_unix"] = json::Value(static_cast<double>(std::time(nullptr)));
+    v["cores"] = json::Value(c.cores);
+    v["ram_mb"] = json::Value(c.ram_mb);
+    v["gfx"] = json::Value(gfx_api_key(c.gfx_api));
+    std::ofstream out(snapshot_meta_path(c), std::ios::binary | std::ios::trunc);
+    if (!out) return false;
+    out << json::dump(v, true) << '\n';
+    return out.good();
+}
+
+bool snapshot_usable(const VmConfig& c, std::string* why_not) {
+    const SnapshotMeta meta = read_snapshot_meta(c);
+    if (!meta.present) {
+        if (why_not) *why_not = "no snapshot metadata";
+        return false;
+    }
+    if (meta.config_hash != config_hash(c)) {
+        if (why_not) *why_not = "snapshot was taken with a different configuration";
+        return false;
+    }
+    return true;
+}
+
+void refresh_snapshot_state(VmConfig& c) { c.snapshot_available = snapshot_usable(c); }
 
 }  // namespace eum

@@ -1,0 +1,67 @@
+name: build-windows
+
+# Produces the actual shippable artifacts: eum_ui.exe (native Win32 GUI),
+# eum.exe (CLI) and the test binary. Static CRT -> no runtime dependencies.
+on:
+  push:
+    branches: ["**"]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  windows:
+    name: windows x64 (MSVC, static CRT)
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: configure
+        run: cmake -S . -B build -A x64 -DCMAKE_BUILD_TYPE=Release
+
+      - name: build
+        shell: cmd
+        run: |
+          cmake --build build --config Release --parallel > build.log 2>&1
+          type build.log
+
+      - name: unit tests
+        shell: cmd
+        run: |
+          build\core\Release\eum_tests.exe | tee tests.log
+
+      - name: cli smoke (doctor / plan / keymap / abi / bench)
+        shell: cmd
+        run: |
+          build\core\Release\eum.exe version
+          build\core\Release\eum.exe doctor --json  > doctor.json
+          build\core\Release\eum.exe plan --preset balanced --image "%LOCALAPPDATA%\EUM\images\system.qcow2" --dir "%LOCALAPPDATA%\EUM\instances" > plan.txt
+          build\core\Release\eum.exe keymap export-default profiles\default.json
+          build\core\Release\eum.exe keymap validate profiles\default.json
+          build\core\Release\eum.exe bench --events 500000
+
+      - name: stage artifacts
+        shell: cmd
+        run: |
+          mkdir dist
+          copy build\Release\eum_ui.exe dist\ 2>nul || copy build\app\Release\eum_ui.exe dist\
+          copy build\core\Release\eum.exe dist\
+          copy build\core\Release\eum_tests.exe dist\
+          copy README.md dist\
+          copy THIRD_PARTY_LICENSES.md dist\
+          copy LICENSE dist\
+          dir dist
+
+      - name: upload (always, so failures are diagnosable)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: eum-windows-x64
+          path: |
+            dist/**
+            build.log
+            tests.log
+            doctor.json
+            plan.txt
+          if-no-files-found: warn
+          retention-days: 30
